@@ -287,3 +287,58 @@ function Start-TargetWindow {
     [void][MouseRig]::Click(); Start-Sleep -Milliseconds 400
     [pscustomobject]@{ Process = $proc; Root = $root; Rect = $wr; Foreground = ([MouseRig]::GetForegroundWindow() -eq $root) }
 }
+
+# A real OLE drag of files, as from Explorer: [FileDrag]::Drop(files, fromX, fromY, toX, toY) returns the drop
+# effect and how many times the drag loop asked the source to continue. ole32's drag loop only sees mouse
+# messages while its thread owns the capture, which takes the foreground thread with the button down over its
+# own window. So the source is a small window under the pointer that the real button press activates, and
+# DoDragDrop starts from its MouseDown on its own STA thread. Pressing over the target instead activates the
+# target and the drag never starts.
+Add-Type -ReferencedAssemblies System.Windows.Forms, System.Drawing @'
+using System;
+using System.Drawing;
+using System.Threading;
+using System.Windows.Forms;
+using System.Runtime.InteropServices;
+public static class FileDrag {
+  [DllImport("user32.dll")] static extern bool SetCursorPos(int x, int y);
+  [DllImport("user32.dll")] static extern void mouse_event(uint f, int dx, int dy, uint data, UIntPtr extra);
+  static void At(int x, int y) { SetCursorPos(x, y); mouse_event(0x0001, 0, 0, 0, UIntPtr.Zero); }
+  public static string Drop(string[] files, int sx, int sy, int dx, int dy) {
+    Form f = null;
+    ManualResetEvent shown = new ManualResetEvent(false), started = new ManualResetEvent(false), done = new ManualResetEvent(false);
+    string effect = "none"; int queries = 0;
+    Thread t = new Thread(() => {
+      f = new Form();
+      f.FormBorderStyle = FormBorderStyle.None; f.StartPosition = FormStartPosition.Manual; f.ShowInTaskbar = false;
+      f.TopMost = true; f.BackColor = Color.Orange; f.Bounds = new Rectangle(sx - 40, sy - 40, 80, 80);
+      f.Shown += (s, e) => { f.Activate(); shown.Set(); };
+      f.QueryContinueDrag += (s, e) => { queries++; };
+      f.MouseDown += (s, e) => {
+        started.Set();
+        effect = f.DoDragDrop(new DataObject(DataFormats.FileDrop, files), DragDropEffects.Copy | DragDropEffects.Link | DragDropEffects.Move).ToString();
+        f.Close();
+      };
+      Application.Run(f);
+      done.Set();
+    });
+    t.IsBackground = true;                 // a hung drag loop must not keep the host process alive
+    t.SetApartmentState(ApartmentState.STA);
+    t.Start();
+    if (!shown.WaitOne(5000)) { return "no source window"; }
+    Thread.Sleep(300);
+    At(sx, sy); Thread.Sleep(150);
+    mouse_event(0x0002, 0, 0, 0, UIntPtr.Zero);                               // LEFTDOWN
+    if (!started.WaitOne(3000)) { mouse_event(0x0004, 0, 0, 0, UIntPtr.Zero); return "drag did not start"; }
+    Thread.Sleep(200);
+    for (int i = 1; i <= 20; i++) { At(sx + (dx - sx) * i / 20, sy + (dy - sy) * i / 20); Thread.Sleep(30); }
+    for (int i = 0; i < 4; i++) { At(dx + (i & 1), dy); Thread.Sleep(100); }     // DragOver at the target
+    mouse_event(0x0004, 0, 0, 0, UIntPtr.Zero);                               // LEFTUP
+    if (!done.WaitOne(10000)) {
+      try { f.BeginInvoke((Action)(() => f.Close())); } catch (Exception) { }
+      return "drop did not finish, queries " + queries;
+    }
+    return effect + ", queries " + queries;
+  }
+}
+'@
