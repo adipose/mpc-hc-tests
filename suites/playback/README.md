@@ -175,6 +175,8 @@ centre the box there. The band cases only ask which colour is present.
 | `libass-buffered-embedded-track` | `subs.mkv` with `RenderSSAUsingLibass=1` and `SPCSize2=10`, so libass renders on the queue's thread: the default track's cyan band is in the frame and the player exits 0. A player from before the change runs this without the thread (the buffer was forced off with libass) and passes too; what fails on it is `unit\test_SubPicQueue.cpp` | patch865 |
 | `libass-buffered-external-file` | the same settings on `ext.mkv` + `ext.ass`: the magenta band | patch865 |
 | `libass-buffered-after-seek` | the same on `subs.mkv` with a seek back posted at 1.5 s, which drops what the thread rendered ahead: the band is in the frame captured at 2.5 s | patch865 |
+| `templateless-dialog-follows-dpi-change` | Pan&Scan presets (4105, a CDpiAwareResizableDialog with no GetDialogTemplateID or SetupAnchors) open at 100%, the primary monitor live to 125%, then the dialog grown by 80 px: its OK button is laid out again at the new DPI and stays inside the dialog, and after the resize OK keeps its distance from the bottom-right corner and the preset list grows with it (unfixed: controls keep their 100% size and lose their anchors) | patch869 |
+| `property-sheet-follows-dpi-change` | File > Properties (814) open at 100%, the primary monitor live to 125%, then the sheet grown by 80 px: its Close button and the Details page's Type field are laid out again at the new DPI, Close stays inside the sheet and keeps its distance from the bottom-right corner after the resize (unfixed: both keep their 100% size around 125% text) | patch869 |
 
 `-Case <pattern>` runs only the cases whose name matches (one pattern per
 argument, `-like` wildcards), e.g. `-Case default-audio-track` or
