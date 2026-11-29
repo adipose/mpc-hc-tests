@@ -17,6 +17,8 @@ Run-WebMalformedCase.guest.ps1    target side: start the player with no file, se
 Run-WebCloseCase.guest.ps1        target side: launch the player repeatedly, close each one while
                                   clients poll /variables.html, record exit code and close time
                                   (result.json)
+Run-WebVariablesCase.guest.ps1    target side: start the player on a clip, read /variables.html once
+                                  it is playing, record the track names and content type (result.json)
 ```
 
 ## Cases
@@ -27,6 +29,13 @@ Run-WebCloseCase.guest.ps1        target side: launch the player repeatedly, clo
 | `header-split-across-reads` | five connections each write `GET /status.html HTTP/1.0\r\n\r\n` with the last 0 to 4 bytes held back, wait 200 ms so the server reads the first part alone, write the rest and read with a 3 s timeout. 1 to 3 split the `\r\n\r\n` across two reads; 0 and 4 are the controls | every connection gets `200`; the player survives and closes |
 | `close-under-requests` | `-CloseRounds` (30) launches on `stereo.mkv`; in each, four clients request `/variables.html` in tight loops for 1.5 s, then the player gets `WM_CLOSE` with them still running | every round exits 0 within 5 s, and the pollers got answers before the close |
 | `malformed-requests` | three raw requests: `GET /status.html` with an ordinary header line (control), the same with a header line that has no colon after it, and `GET /status.html?redir=%2F%0D%0AX-Injected%3A%20yes` | the control and the colonless request both get `200` and the player survives; the `302` has no `X-Injected` header line of its own |
+| `variables-track-names` | two launches on `subs.mkv` (one audio track, German subtitle default), one with `EnableAudioSwitcher=1` and one with `0`, reading `/variables.html` once it reports state 2 | both answer `text/html` with a non-empty `[audiotrack]` and a `[subtitletrack]` naming the `[ger]` track; the player closes |
+
+Before the fix (#4490) `GetCurrentAudioTrackIdx` read the name only from the
+internal audio switcher, so with the switcher off `[audiotrack]` was always
+empty, while `status.json` already fell back to the splitter. The case also
+checks the content type because the fix moved `OnVariables` onto the UI thread
+through `BuildOnUIThread`, which used to answer only JSON.
 
 In `close-under-requests`, before the fix (#4257, drdump 147489303) the web
 server was stopped only by `CMainFrame`'s destructor. `m_api`, which owns it,
