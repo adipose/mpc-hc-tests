@@ -80,6 +80,7 @@
     <ClCompile Include="test_GolombBuffer.cpp" />
     <ClCompile Include="test_HdmvClipInfo.cpp" />
     <ClCompile Include="test_SubRipAndSSA.cpp" />
+    <ClCompile Include="test_SamiAndEventParam.cpp" />
     <ClCompile Include="test_LibassFlatten.cpp" />
     <ClCompile Include="test_LibassTrackData.cpp" />
     <ClCompile Include="test_LibassTimeline.cpp" />
