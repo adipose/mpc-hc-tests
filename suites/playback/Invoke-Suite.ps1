@@ -2931,6 +2931,33 @@ try {
         }
         Complete-Case 'property-sheet-follows-dpi-change' $problems
     }
+
+    # 75. The information and statistics bars drop their tooltips when a file closes (patch874).
+    #    CPlayerInfoBar::RemoveAllLines destroyed the line windows without the DelTool that RemoveLine does, so
+    #    every open added one tool per line to the bar's tooltip and none ever went away. Four files on the
+    #    command line, both bars shown (ControlState 31), the next file at 4, 6.5 and 9 s. The tool count of each
+    #    tooltip of the process is read at 3 s and at 11 s; none may hold more than one tool more at the end.
+    #    The statistics bar has about six lines while playing, so the unfixed player's grows by about 18.
+    if (Test-CaseSelected 'info-bar-tooltips-removed-on-close') {
+        $c = Invoke-PlayerCase -Name 'info-bar-tooltips-removed-on-close' -Clip 'stereo.mkv' `
+            -Switches '"C:\mpc-test\media\third.mkv" "C:\mpc-test\media\folder\a.mkv" "C:\mpc-test\media\folder\b.mkv" /play' `
+            -Settings @{ ControlState = 31 } -PostCommands '4:920,6.5:920,9:920' -ControlAt '3:tips:0,11:tips:0' -CloseAtSec 12
+        $problems = @(Get-ProcessProblem $c.Run)
+        $steps = @($c.Run.controls | Where-Object { $_.op -eq 'tips' })
+        if ($steps.Count -ne 2) { $problems += "$($steps.Count) tooltip reading(s), expected 2" }
+        else {
+            $before = @{}; foreach ($t in @($steps[0].tips)) { $before[[string] $t.hwnd] = [long] $t.count }
+            $most = (@($steps[0].tips) | Measure-Object -Property count -Maximum).Maximum
+            if ($most -lt 3) { $problems += "no tooltip held 3 tools or more after the first open (most $most): the statistics bar has no lines, so the case proves nothing" }
+            foreach ($t in @($steps[1].tips)) {
+                $key = [string] $t.hwnd
+                if (-not $before.ContainsKey($key)) { continue }
+                if ($t.count -gt 1 -or $before[$key] -gt 1) { Note Gray ("      tooltip {0:X}: {1} -> {2} tools" -f [long] $t.hwnd, $before[$key], $t.count) }
+                if ($t.count - $before[$key] -gt 1) { $problems += ("tooltip {0:X} went from {1} to {2} tools over three file changes: tools are not removed when a file closes" -f [long] $t.hwnd, $before[$key], $t.count) }
+            }
+        }
+        Complete-Case 'info-bar-tooltips-removed-on-close' $problems
+    }
 }
 finally {
     Remove-PSSession $session -ErrorAction SilentlyContinue
