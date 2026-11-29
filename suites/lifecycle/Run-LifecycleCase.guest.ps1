@@ -39,6 +39,12 @@
 #             player saved from the ini it was given. With libass on, GetRenderersSettings() (which
 #             the Subtitles page calls) wrote 0 over the user's subtitle buffer size, and SaveSettings
 #             then wrote that back as SPCSize2.
+#   idle      The frame is closed with WM_CLOSE and nothing opened. Recorded: the exit code and the ini
+#             afterwards. The Organize Favorites and Download Subtitles dialogs are created hidden at
+#             startup; ResizableLib restored their placement only on first show but saved it on every
+#             destroy, so a session that never opened them overwrote the stored position (#4488).
+#   favorites Organize Favorites is opened (ID_FAVORITES_ORGANIZE posted) and its window rect
+#             recorded, then WM_CLOSE. A guard that the stored placement is still restored on show.
 param([Parameter(Mandatory)] [string] $Job)
 
 $ErrorActionPreference = 'Stop'
@@ -161,6 +167,24 @@ try {
     }
 
     Start-Sleep -Milliseconds 1500
+
+    if ($j.Case -eq 'idle' -or $j.Case -eq 'favorites') {
+        if ($j.Case -eq 'favorites') {
+            [void][Life]::PostMessage($frame, 0x0111, [IntPtr][int]$j.Ids.FavoritesOrganize, [IntPtr]::Zero)
+            $dlg = Wait-For {
+                foreach ($w in [Life]::TopLevel($pid0, '#32770')) { if ([Life]::GetWindow($w, 4) -eq $frame) { return $w } } # GW_OWNER
+            } 10000
+            if (-not $dlg) { throw 'Organize Favorites did not open' }
+            Start-Sleep -Milliseconds 500
+            $result.dialogRect = [Life]::Rect($dlg)
+        }
+        [void][Life]::PostMessage($frame, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero) # WM_CLOSE
+        $result.exited = $script:proc.WaitForExit(20000)
+        $result.exitCode = if ($result.exited) { $script:proc.ExitCode } else { $null }
+        $ini = [IO.Path]::ChangeExtension($j.Exe, 'ini')
+        $result.iniAfter = if (Test-Path $ini) { [IO.File]::ReadAllText($ini) } else { '' }
+        return
+    }
 
     if ($j.Case -eq 'update') {
         [void][Life]::PostMessage($frame, 0x0111, [IntPtr][int]$j.Ids.CheckForUpdate, [IntPtr]::Zero)

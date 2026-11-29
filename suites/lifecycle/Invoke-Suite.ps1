@@ -32,6 +32,11 @@
                                  DrDump 147447113)
       libass-keeps-subpic-queue-size  libass on and SPCSize2=10 in the ini, Options opened at
                                  Subtitles and cancelled, then WM_CLOSE: the ini still says 10
+      unopened-dialogs-keep-placement  stored placements for Organize Favorites and Download
+                                 Subtitles, the player started and closed without opening them:
+                                 both are unchanged in the ini (#4488)
+      favorites-opens-at-saved-placement  the same ini, Organize Favorites opened: it is at the
+                                 stored position
 
     Nothing here needs real input: these are posted commands and the evidence is a WinEvent hook, so
     the scheduled task is only there to put the player in the console session.
@@ -96,6 +101,7 @@ $ids = @{
     ResetButton = Get-ResourceId 'IDC_RESET_SETTINGS' 11133
     CheckForUpdate = Get-ResourceId 'ID_HELP_CHECKFORUPDATE' 41321
     UpdateText  = Get-ResourceId 'IDC_UPDATE_DLG_TEXT' 22051
+    FavoritesOrganize = Get-ResourceId 'ID_FAVORITES_ORGANIZE' 937
 }
 $idMiscPage = Get-ResourceId 'IDD_PPAGEMISC' 10052
 $idSubtitlesPage = Get-ResourceId 'IDD_PPAGESUBTITLES' 10026
@@ -293,6 +299,47 @@ try {
         if (-not $saved.Success) { $p += 'no SPCSize2 in the ini after exit' }
         elseif ($saved.Groups[1].Value -ne '10') { $p += "SPCSize2 saved as $($saved.Groups[1].Value), not 10" }
         Complete-Case 'libass-keeps-subpic-queue-size' $p
+    }
+
+    # Organize Favorites and Download Subtitles are created hidden when the frame is. ResizableLib
+    # restored a dialog's placement on its first show but saved it on every destroy, so a session that
+    # never opened them wrote their default position over the stored one (#4488).
+    $favPlacement = '200,150,800,600,1,0,-1,-1'
+    $subPlacement = '240,180,900,640,1,0,-1,-1'
+    $placementIni = "[Settings]`r`nUpdaterAutoCheck=0`r`nKeepHistory=0`r`n" +
+        "[Dialogs\OrganizeFavorites]`r`nWindowPlacement=$favPlacement`r`n" +
+        "[Dialogs\SubtitleDl]`r`nWindowPlacement=$subPlacement`r`n"
+    function Get-IniValue {
+        param([string] $Text, [string] $Section, [string] $Key)
+        $m = [regex]::Match($Text, '(?ms)^\[' + [regex]::Escape($Section) + '\]\r?\n(.*?)(?=^\[|\z)')
+        if (-not $m.Success) { return $null }
+        $v = [regex]::Match($m.Groups[1].Value, '(?m)^' + [regex]::Escape($Key) + '=(.*?)\r?$')
+        if ($v.Success) { $v.Groups[1].Value } else { $null }
+    }
+    if (Wanted 'unopened-dialogs-keep-placement') {
+        $run = Invoke-LifecycleJob -Name 'unopened-dialogs-keep-placement' -JobCase 'idle' -How '' -IniText $placementIni
+        $p = @()
+        if (-not $run.exited) { $p += 'the player did not exit within 20 s' }
+        elseif ($run.exitCode -ne 0) { $p += ('exit code 0x{0:X8}' -f [uint32]$run.exitCode) }
+        foreach ($x in @(@{ S = 'Dialogs\OrganizeFavorites'; V = $favPlacement }, @{ S = 'Dialogs\SubtitleDl'; V = $subPlacement })) {
+            $saved = Get-IniValue $run.iniAfter $x.S 'WindowPlacement'
+            if ($saved -ne $x.V) { $p += "$($x.S) WindowPlacement saved as '$saved', not '$($x.V)'" }
+        }
+        Complete-Case 'unopened-dialogs-keep-placement' $p
+    }
+    # The guard: a stored placement is still applied when the dialog is first shown. Organize is
+    # disabled with no favorites, and MFC drops a posted command its update handler disables, so one
+    # file favorite is stored.
+    if (Wanted 'favorites-opens-at-saved-placement') {
+        $favIni = $placementIni + "[Favorites\Files]`r`nName0=placement test;0;0;C:\nothing.mkv`r`n"
+        $run = Invoke-LifecycleJob -Name 'favorites-opens-at-saved-placement' -JobCase 'favorites' -How '' -IniText $favIni
+        $p = @()
+        $d = @($run.dialogRect)
+        if ($d.Count -ne 4) { $p += 'no dialog rect recorded' }
+        elseif ($d[0] -ne 200 -or $d[1] -ne 150) { $p += "the dialog opened at $($d[0]),$($d[1]), not at the stored 200,150" }
+        if (-not $run.exited) { $p += 'the player did not exit within 20 s' }
+        elseif ($run.exitCode -ne 0) { $p += ('exit code 0x{0:X8}' -f [uint32]$run.exitCode) }
+        Complete-Case 'favorites-opens-at-saved-placement' $p
     }
 
     # The reset guard. Options opens at Miscellaneous; ResetMarker is a key only a reset removes.
