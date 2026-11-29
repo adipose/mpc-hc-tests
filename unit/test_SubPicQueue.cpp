@@ -513,6 +513,44 @@ TEST(SubPicQueue, BufferedQueueRendersAgainAfterInvalidate)
     EXPECT_GE(p.pProvider->m_renders - nRendersBefore, (int)frames.size());
 }
 
+// At a player start the thread renders ahead before the first frame is shown,
+// and the window layout then invalidates the queue three or four times
+// (SetPosition, SetSubPicProvider, the first SetFPS). A queue filled to its
+// full size threw all of it away each time; until frames are asked for, it
+// renders only the head: one picture queued and one waiting for room.
+TEST(SubPicQueue, BufferedQueueRendersLittleAheadBeforeTheFirstFrame)
+{
+    const int nInvalidations = 3;
+    Playback p({ kMove }, 10, 24.0);
+    p.pQueue->SetTime(kMove.start);
+    p.Settle();
+    for (int i = 0; i < nInvalidations; i++) {
+        p.pQueue->Invalidate();
+        p.Settle();
+    }
+    const int nRendersBefore = p.pProvider->m_renders;
+    EXPECT_LE(nRendersBefore, 2 * (1 + nInvalidations) + 2)
+            << "renders before the first frame, for a queue of " << p.nSize << " invalidated " << nInvalidations << " times";
+
+    p.Play(kMove.start, kMove.start + 2000 * kMs);
+    const std::vector<Shown> frames = p.ShownIn(kMove.start, kMove.start + 2000 * kMs);
+    ASSERT_GT(frames.size(), 40u);
+    EXPECT_EQ(CountOffTime(frames, 0), 0) << "of " << frames.size() << " frames";
+}
+
+// The small start does not keep the buffer small: once frames are asked for,
+// the thread fills it to its full size.
+TEST(SubPicQueue, BufferedQueueReachesItsFullSizeOnceFramesAreShown)
+{
+    Playback p({ kMove }, 10, 24.0);
+    p.Play(kMove.start, kMove.start + 1000 * kMs);
+    p.Settle();
+    int nSubPics = 0;
+    REFERENCE_TIME rtNow, rtStart, rtStop;
+    p.pQueue->GetStats(nSubPics, rtNow, rtStart, rtStop);
+    EXPECT_EQ(nSubPics, p.nSize) << "after " << p.shown.size() << " frames";
+}
+
 #ifdef MPCTEST_HAVE_QUEUE_TIMING
 
 TEST(SubPicQueueTiming, SnapsToTheSegmentStartWithinTwoMilliseconds)
