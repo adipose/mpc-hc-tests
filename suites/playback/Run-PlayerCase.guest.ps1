@@ -85,6 +85,8 @@ param(
                                          # command 0 only reads.
                                          # <sec>:clip:0 reads the clipboard's text; the runner seeds it
                                          # with a sentinel before the player starts when any step does.
+                                         # <sec>:tips:0 records TTM_GETTOOLCOUNT of every tooltip window
+                                         # the player's process owns, as "tips", a list of {hwnd, count}.
                                          # Decimal. Recorded under "controls".
     [int] $PluggedScale = 0              # non-zero: before the player starts, set the display scale of the one
                                          # monitor that is not the primary (the plugged virtual one) to this
@@ -593,6 +595,29 @@ function Invoke-ControlStep {
             catch { $err = $_.Exception.Message; Start-Sleep -Milliseconds 50 }
         }
         return [ordered]@{ at = $Step.at; op = 'clip'; ctrl = 0; text = $text; error = $err }
+    }
+
+    if ($Step.op -eq 'tips') {
+        # <sec>:tips:0, no control: the tool count of each tooltip window of the player's process. Tooltips are
+        # top-level popups, so they are found by class among the process's windows. Their hwnds stay the same
+        # for the run, so a case can follow one tooltip's count from step to step.
+        $tips = [System.Collections.Generic.List[object]]::new()
+        $top = [MpcTest.User32+EnumWindowsProc] {
+            param($hWnd, $lParam)
+            $procId = [uint32] 0
+            [void] [MpcTest.User32]::GetWindowThreadProcessId($hWnd, [ref] $procId)
+            if ($procId -eq $ProcessId) {
+                $className = [Text.StringBuilder]::new(64)
+                [void] [MpcTest.User32]::GetClassNameW($hWnd, $className, $className.Capacity)
+                if ($className.ToString() -eq 'tooltips_class32') {
+                    $count = [long] [MpcTest.User32]::SendMessageW($hWnd, 0x040D, [IntPtr]::Zero, [IntPtr]::Zero)   # TTM_GETTOOLCOUNT
+                    $tips.Add([ordered]@{ hwnd = [long] $hWnd; count = $count })
+                }
+            }
+            return $true
+        }
+        [void] [MpcTest.User32]::EnumWindows($top, [IntPtr]::Zero)
+        return [ordered]@{ at = $Step.at; op = 'tips'; ctrl = 0; tips = @($tips) }
     }
     # fprobe is a probe of a control in the player's own frame (its status bar, its toolbars) rather than in a dialog;
     # sbar captures the bar such a control sits in, redraw repaints it.
