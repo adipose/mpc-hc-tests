@@ -17,7 +17,8 @@ formats, and an audio pin of its own. The suite takes whatever
 `CLSID_VideoInputDeviceCategory` lists first. `CaptureAudioDevice` in
 `testbed.config.psd1` picks the audio source by a friendly-name substring;
 otherwise the first audio capture device is used (on a guest, vaudio's
-microphone).
+microphone). `CaptureVideoDevice` does the same for the camera, for a machine
+whose first video device is not the one to test.
 
 ## Cases
 
@@ -58,14 +59,39 @@ own audio pin (`m_pAudCap = m_pVidCap`), the path a capture card such as the
 The pre-fix build fails it the same way: 0.03 s of video, two audio streams.
 
 `preview-with-mpcvr`: preview only, with MPC Video Renderer as the output
-renderer. Capture cannot use MPCVR and must substitute EVR-CP; the
-`filtergraph.log` must not show "Trying MPC Video Renderer", a renderer must
-connect, and the player must keep answering and close. Unfixed 2.8.2 set the
-capture flag after the renderers were chosen and connects MPCVR to the Smart
-Tee (clsid2/mpc-hc#4280, be66b4b8b1). It records nothing, so it does not
-depend on the #4285 mux fix (#4300, a761b87396). Skipped
-without `MPCVR\` beside the player (a release zip has it, a source build does
-not).
+renderer. From 270018c359 capture replaced MPCVR with EVR-CP, after the
+#2424 and #2737 crashes; clsid2/mpc-hc#4494 allows it again, because MPCVR
+0.8.1 and later no longer crash (`preview-mpcvr-sd`). So `filtergraph.log`
+must show MPC Video Renderer connected, the player must show no "Unexpected
+error" box, keep answering and close. Unfixed 2.8.2 also put MPCVR in the
+graph, by accident (#4280, be66b4b8b1), and hung on close, which this still
+catches. A build that still has the block fails the case. It records nothing,
+so it does not depend on the #4285 mux fix (#4300, a761b87396). Skipped
+when there is no MPCVR, neither `MPCVR\` beside the player (a release zip has
+it, a source build does not) nor a registered one.
+
+`preview-mpcvr-sd`: the #2424 / #2737 crash. Open the device once, write its
+saved type in the ini as YUY2 720x576 with a VIDEOINFOHEADER and `rcSource`
+set to the picture (the media type of the #2424 card), and open it again with
+MPC Video Renderer. MPCVR must connect to the Smart Tee, show no "Unexpected
+error" box, and the camera's frame number must advance in the preview. The
+graph has to be built at that format: a format change on a running graph keeps
+the renderer, which is never offered the new type.
+
+MPCVR pads the width to the GPU's texture row pitch (720 to 768) and asks
+upstream with `QueryAccept`; ksproxy says yes but keeps sending 720 wide
+samples, which the Smart Tee preview pin passes straight through. MPCVR before
+0.8 then reads 884736 bytes from each 829440 byte buffer and faults on the next
+page, called from `qcap.dll`. That needs a GPU that pads a 1440 byte row: on a
+Radeon 780M, 0.7.1 and 0.7.3 fail and 0.8.1 and 0.11.1 pass. The Hyper-V guests
+never pad (WARP and the Hyper-V adapter both give a 1440 byte pitch), so there
+the case runs the same graph but passes with any MPCVR. To see the crash, run
+it on a test-signed host with avs-vcamera installed and `CaptureVideoDevice`
+set to `avs-vcamera`, no `MPCVR\` beside the player, and an MPCVR older than
+0.8 registered: the player refuses an `MPCVR\` folder older than 0.9 and
+prefers a newer one to a registered MPCVR. Skipped when there is no MPCVR
+beside the player or registered, or when the device does not open at YUY2
+720x576.
 
 `record-mkv`: record to Matroska for `-MkvSeconds` (default 8) and walk the
 file's Segment from end to end. It must hold one Info and one Tracks, and

@@ -35,10 +35,19 @@
                              when the video device has no audio output pin.
 
       preview-with-mpcvr     Preview with MPC Video Renderer as the output
-                             renderer, which capture must replace with
-                             EVR-CP: the graph log must not try MPCVR (#4280,
-                             be66b4b8b1; unfixed 2.8.2 connects it). Skipped
+                             renderer. Since clsid2/mpc-hc#4494 capture uses
+                             it (270018c359 had replaced it with EVR-CP): it
+                             must connect, report no crash, and the player
+                             must close (unfixed 2.8.2 hung, #4280). Skipped
                              without MPCVR\ beside the player.
+
+      preview-mpcvr-sd       The #2424/#2737 crash: open the device at YUY2
+                             720x576 with MPCVR. MPCVR must connect to the
+                             Smart Tee, report no crash, and the frame number
+                             must advance. Fails with MPCVR before 0.8 only on
+                             a GPU that pads the row pitch (not the Hyper-V
+                             guests). Skipped without MPCVR\ beside the
+                             player or without that format on the device.
 
       bar-float-redock      Float and re-dock the capture bar, the last time
                              with no queued message reaching the bar between
@@ -68,7 +77,8 @@
     No rig: NeedsRig = $false. The suite needs a video capture source where it
     runs. On the host that is whatever camera is installed (e2eSoft VCam); the
     audio source is the first audio capture device, or the one whose friendly
-    name contains CaptureAudioDevice from testbed.config.psd1.
+    name contains CaptureAudioDevice from testbed.config.psd1. CaptureVideoDevice
+    likewise picks the camera when the first one is not the one to test.
 
     -VMName runs the same cases on a test guest instead, against the
     avs-vcamera virtual camera (tests\vcamera; ..\playback\Install-OutputDevices.ps1
@@ -201,7 +211,12 @@ function Find-Config {
 }
 $cfg = Find-Config
 $audioPref = if ($cfg.ContainsKey('CaptureAudioDevice')) { $cfg.CaptureAudioDevice } else { '' }
-$video = $videoDevices | Select-Object -First 1
+# CaptureVideoDevice picks the camera by a friendly-name substring, as CaptureAudioDevice does the audio
+# source, for a machine whose first video device is not the one to test (a host with several cameras).
+$videoPref = if ($cfg.ContainsKey('CaptureVideoDevice')) { $cfg.CaptureVideoDevice } else { '' }
+$video = $null
+if ($videoPref) { $video = $videoDevices | Where-Object { $_.FriendlyName -like "*$videoPref*" } | Select-Object -First 1 }
+if (-not $video) { $video = $videoDevices | Select-Object -First 1 }
 $audio = $null
 if ($audioPref) { $audio = $audioDevices | Where-Object { $_.FriendlyName -like "*$audioPref*" } | Select-Object -First 1 }
 if (-not $audio) { $audio = $audioDevices | Select-Object -First 1 }
@@ -351,6 +366,11 @@ public static class W {
   // GetWindowText reads another process's controls from a cache, often empty; WM_GETTEXT is marshalled.
   [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern IntPtr SendMessage(IntPtr h, uint m, IntPtr w, StringBuilder l);
   public static string Text(IntPtr h) { var s = new StringBuilder(1024); SendMessage(h, 0x000D, (IntPtr)1024, s); return s.ToString(); }
+  // WM_GETTEXT with a time limit, for a player that may be stopped behind its crash box: null if no answer.
+  [DllImport("user32.dll", CharSet = CharSet.Unicode, EntryPoint = "SendMessageTimeoutW")] static extern IntPtr SendMessageTimeoutText(IntPtr h, uint m, IntPtr w, StringBuilder l, uint f, uint t, out IntPtr r);
+  public static string TextWithin(IntPtr h, uint ms) { var s = new StringBuilder(1024); IntPtr r; return SendMessageTimeoutText(h, 0x000D, (IntPtr)1024, s, 2, ms, out r) == IntPtr.Zero ? null : s.ToString(); }
+  // Per-monitor DPI awareness, so window rectangles and PrintWindow agree in physical pixels on a scaled display.
+  [DllImport("user32.dll")] public static extern bool SetProcessDpiAwarenessContext(IntPtr value);
   [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out RECT r);
   [DllImport("user32.dll")] public static extern bool PrintWindow(IntPtr h, IntPtr dc, uint flags);
   [DllImport("user32.dll")] public static extern bool IsWindow(IntPtr h);
@@ -365,6 +385,10 @@ public static class W {
 '@
 }
 $W = [MpcCapture.W]
+# Per-monitor aware (DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2). Unaware, the suite gets scaled-down window
+# rectangles on a scaled display while PrintWindow captures a renderer's surface at full size, so the frame
+# strip is sampled in the wrong place. No effect at 100%. Fails harmlessly if the process is already set.
+try { [void]$W::SetProcessDpiAwarenessContext([IntPtr](-4)) } catch { }
 
 # Capture bar dialog (IDD_CAPTURE_DLG) control ids from src\mpc-hc\resource.h.
 $IDC_COMBO5  = 11004   # video dimension
@@ -511,7 +535,7 @@ function Read-MkvLayout {
     [pscustomobject]@{ Children = $children; SeekEntries = $entries }
 }
 
-$cases = @('record-with-previews', 'resolution-changes', 'record-camera-audio', 'preview-with-mpcvr', 'preview-after-reselect', 'bar-float-redock', 'record-mkv', 'saved-type-stale-punk')
+$cases = @('record-with-previews', 'resolution-changes', 'record-camera-audio', 'preview-with-mpcvr', 'preview-mpcvr-sd', 'preview-after-reselect', 'bar-float-redock', 'record-mkv', 'saved-type-stale-punk')
 if ($Case) { $cases = $cases | Where-Object { $n = $_; $Case | Where-Object { $n -like $_ } } }
 
 # --- record-with-previews, record-camera-audio --------------------------------------------
@@ -689,42 +713,189 @@ if ($cases -contains 'record-camera-audio') {
 # --- preview-with-mpcvr ------------------------------------------------------------------
 #
 # Preview with MPC Video Renderer as the output renderer (DSVidRen 14; LastGPUCheck as the playback suite's
-# MPCVR cases set it). MPCVR cannot run a capture graph, so CFGManagerPlayer substitutes EVR-CP
-# (594b674b30) when m_bIsCapture -- but CFGManagerCapture set that flag only after its base constructor had
-# picked the renderers, so the substitute never applied and MPCVR went into the capture graph
-# (clsid2/mpc-hc#4280, where it hung; be66b4b8b1 passes the flag into the constructor). The graph log says
-# which renderers were tried: unfixed 2.8.2 logs "Trying MPC Video Renderer" and connects it to the Smart
-# Tee, the fix never tries it. No recording, so the case does not depend on the #4285 mux fix. Skipped
-# when the player has no MPCVR\ beside it.
+# MPCVR cases set it). From 270018c359 capture replaced MPCVR with EVR-CP, after clsid2/mpc-hc#2424 and
+# #2737 crashed it; clsid2/mpc-hc#4494 allows it again, since MPCVR 0.8.1 and later no longer crash there
+# (preview-mpcvr-sd is that crash). So MPCVR must be tried and connected, the player must keep answering and
+# report no crash, and it must close: unfixed 2.8.2 put MPCVR in the graph by accident (#4280, be66b4b8b1)
+# and hung on close. No recording, so the case does not depend on the #4285 mux fix. Skipped when the player
+# has no MPCVR\ beside it.
+
+function Test-Mpcvr {
+    # The player uses MPCVR\ beside it when that is 0.9 or later, and otherwise a registered MPCVR. A
+    # registered one is how an MPCVR older than 0.9 gets tested, with no MPCVR\ folder.
+    (Test-Path (Join-Path (Split-Path $PlayerBinary -Parent) 'MPCVR\MpcVideoRenderer64.ax')) -or
+        (Test-Path 'Registry::HKEY_CLASSES_ROOT\CLSID\{71F080AA-8661-4093-B15E-4F6903E77D0A}\InprocServer32')
+}
+
+function Get-CrashBox($Player) {
+    # The player's own exception handler reports a fault in a dialog titled "Unexpected error" and the process
+    # stays up behind it. Returns the dialog's text, or $null.
+    Get-CrashBoxOf $Player.Process.Id
+}
+
+function Get-CrashBoxOf([int] $ProcessId) {
+    foreach ($h in $W::TopWindows([uint32]$ProcessId)) {
+        if ($W::Txt($h) -eq 'Unexpected error') {
+            return (($W::Children($h) | ForEach-Object { $W::TextWithin($_, 2000) } | Where-Object { $_ -and $_ -ne 'OK' }) -join ' ') -replace '\s+', ' '
+        }
+    }
+    $null
+}
+
+function Stop-CasePlayers([string] $Name) {
+    # After a throw from Start-CapturePlayer: a fault while the device opens comes before the Live window, so
+    # the throw says only that the window never came. Returns the crash box's text if one is up, and ends the
+    # case's players either way.
+    $crash = $null
+    foreach ($p in @(Get-Process mpc-hc64 -ErrorAction SilentlyContinue | Where-Object { $_.Path -like "$OutDir\$Name\*" })) {
+        if (-not $crash) { $crash = Get-CrashBoxOf $p.Id }
+        Stop-Process -Id $p.Id -Force
+    }
+    $crash
+}
 
 if ($cases -contains 'preview-with-mpcvr') {
     $name = 'preview-with-mpcvr'
-    if (-not (Test-Path (Join-Path (Split-Path $PlayerBinary -Parent) 'MPCVR\MpcVideoRenderer64.ax'))) {
-        $skipped++; Note Yellow "SKIP $name`: no MPCVR\MpcVideoRenderer64.ax beside $PlayerBinary"
+    if (-not (Test-Mpcvr)) {
+        $skipped++; Note Yellow "SKIP $name`: no MPCVR\MpcVideoRenderer64.ax beside $PlayerBinary and none registered"
     } else {
         $problems = @()
         New-Item -ItemType Directory -Force (Join-Path $OutDir $name) | Out-Null
         try {
             $player = Start-CapturePlayer $name (Join-Path $OutDir "$name\unused.avi") $audio.DisplayName @{ DSVidRen = 14; LastGPUCheck = 500000 }
+            $crash = $null
             try {
                 Start-Sleep -Seconds 4
-                if (-not $W::Answers($player.Main, 3000)) { $problems += 'main window not answering while previewing' }
+                $crash = Get-CrashBox $player
+                if ($crash) { $problems += "the player reported an unexpected error: $crash" }
+                elseif ($player.Process.HasExited) { $problems += "player exited while previewing, code 0x$('{0:X8}' -f $player.Process.ExitCode)" }
+                elseif (-not $W::Answers($player.Main, 3000)) { $problems += 'main window not answering while previewing' }
             } finally {
-                if (-not (Stop-CapturePlayer $player)) { $problems += 'player did not close on WM_CLOSE within 20 s' }
+                if ($crash) { Stop-Process -Id $player.Process.Id -Force }
+                elseif (-not $player.Process.HasExited -and -not (Stop-CapturePlayer $player)) { $problems += 'player did not close on WM_CLOSE within 20 s' }
             }
             $log = Join-Path $player.Dir 'filtergraph.log'
             if (-not (Test-Path $log)) { $problems += 'no filtergraph.log' }
             else {
                 $lines = Get-Content $log
-                if ($lines -match 'Trying MPC Video Renderer') { $problems += 'MPC Video Renderer was tried in the capture graph: ' + ((($lines -match 'MPC Video Renderer') | Select-Object -First 2) -join ' / ') }
-                if (-not ($lines -match 'Renderer.* connected to')) { $problems += 'no video renderer connected' }
+                if (-not ($lines -match 'MPC Video Renderer connected to')) {
+                    $problems += 'MPC Video Renderer is not in the capture graph: ' + ((($lines -match 'Renderer') | Select-Object -Last 2) -join ' / ')
+                }
             }
         } catch {
             # A player that never shows its Live window throws from Start-CapturePlayer: this case's failure.
-            Get-Process mpc-hc64 -ErrorAction SilentlyContinue | Where-Object { $_.Path -like "$OutDir\$name\*" } | Stop-Process -Force
-            $problems += "$_"
+            $c = Stop-CasePlayers $name
+            if ($c) { $problems += "the player reported an unexpected error while opening: $c" } else { $problems += "$_" }
         }
         Report $name $problems
+    }
+}
+
+# --- preview-mpcvr-sd ------------------------------------------------------------------------
+#
+# The clsid2/mpc-hc#2424 and #2737 crash. The card in #2424 sent YUY2 720x576 with a VIDEOINFOHEADER and
+# rcSource set to the picture. MPCVR pads the width to the GPU's texture row pitch (720 to 768) and asks
+# upstream through QueryAccept; ksproxy says yes but goes on sending 720 wide samples, and the Smart Tee's
+# preview pin hands those buffers to the renderer as they are. MPCVR before 0.8 then read 884736 bytes out of
+# each 829440 byte buffer: an access violation on the next page, from qcap.dll. MPCVR 0.8.1 and later do not.
+#
+# The graph has to be built at that format: changing format on a running graph keeps the renderer and never
+# offers it the new type. So open once, write the camera's saved type as YUY2 720x576 (the [Capture\<device>]
+# Format and MediaType keys, the raw VIDEOINFOHEADER and x64 AM_MEDIA_TYPE in the ini's A-P form), and open
+# again. MPCVR must connect to the Smart Tee, the player must report no crash, the frame number in the picture
+# must advance, and the player must close.
+#
+# It only reproduces on a GPU that pads a 1440 byte row. The Hyper-V guests (WARP and the Hyper-V adapter)
+# never pad, so there the case runs the same graph and passes whatever MPCVR is beside the player; on a real
+# GPU (Radeon 780M) MPCVR 0.7.1 and 0.7.3 fail it and 0.8.1 and 0.11.1 pass. Skipped without MPCVR\ beside
+# the player, or when the device does not offer YUY2 720x576 (avs-vcamera does).
+
+if ($cases -contains 'preview-mpcvr-sd') {
+    $name = 'preview-mpcvr-sd'
+    if (-not (Test-Mpcvr)) {
+        $skipped++; Note Yellow "SKIP $name`: no MPCVR\MpcVideoRenderer64.ax beside $PlayerBinary and none registered"
+    } else {
+        $problems = @(); $skip = ''
+        New-Item -ItemType Directory -Force (Join-Path $OutDir $name) | Out-Null
+        $avi = Join-Path $OutDir "$name\unused.avi"
+        try {
+            $player = Start-CapturePlayer $name $avi $audio.DisplayName @{ DSVidRen = 14; LastGPUCheck = 500000 }
+            if (-not (Stop-CapturePlayer $player)) { $problems += 'first open: player did not close on WM_CLOSE within 20 s' }
+
+            function Enc([byte[]] $b) { -join ($b | ForEach-Object { [char](65 + ($_ -band 15)) + [char](65 + ($_ -shr 4)) }) }
+            function PutI32([byte[]] $b, [int] $at, [long] $v) { [BitConverter]::GetBytes([int32]$v).CopyTo($b, $at) }
+            $size = 720 * 576 * 2
+            $mt = New-Object byte[] 88                                                       # AM_MEDIA_TYPE, x64
+            ([Guid]'73646976-0000-0010-8000-00AA00389B71').ToByteArray().CopyTo($mt, 0)     # MEDIATYPE_Video
+            ([Guid]'32595559-0000-0010-8000-00AA00389B71').ToByteArray().CopyTo($mt, 16)    # MEDIASUBTYPE_YUY2
+            PutI32 $mt 32 1; PutI32 $mt 36 0; PutI32 $mt 40 $size                            # fixed size, not temporal
+            ([Guid]'05589F80-C356-11CE-BF01-00AA0055595A').ToByteArray().CopyTo($mt, 44)    # FORMAT_VideoInfo
+            PutI32 $mt 72 88                                                                 # cbFormat
+            $vih = New-Object byte[] 88                                                      # VIDEOINFOHEADER
+            PutI32 $vih 8 720; PutI32 $vih 12 576; PutI32 $vih 24 720; PutI32 $vih 28 576   # rcSource, rcTarget
+            PutI32 $vih 32 ($size * 8 * 25)
+            [BitConverter]::GetBytes([int64]400000).CopyTo($vih, 40)                        # 25 fps
+            PutI32 $vih 48 40; PutI32 $vih 52 720; PutI32 $vih 56 576
+            [BitConverter]::GetBytes([int16]1).CopyTo($vih, 60); [BitConverter]::GetBytes([int16]16).CopyTo($vih, 62)
+            [Text.Encoding]::ASCII.GetBytes('YUY2').CopyTo($vih, 64); PutI32 $vih 68 $size
+
+            $ini = Join-Path $player.Dir 'mpc-hc64.ini'
+            $section = '[Capture\' + ($video.DisplayName -replace '\\', '/') + ']'
+            $lines = [Collections.Generic.List[string]] (Get-Content $ini)
+            $at = $lines.IndexOf($section)
+            if ($at -ge 0) {
+                # Replace the section the first open saved.
+                $end = $at + 1; while ($end -lt $lines.Count -and -not $lines[$end].StartsWith('[')) { $end++ }
+                $lines.RemoveRange($at, $end - $at)
+            }
+            $lines.Add($section); $lines.Add('Format=' + (Enc $vih)); $lines.Add('MediaType=' + (Enc $mt))
+            $lines | Set-Content $ini -Encoding ascii
+
+            $player = Start-CapturePlayer $name $avi -KeepIni
+            $crash = $null
+            try {
+                # The crash comes while the graph starts, and the player's UI can stop behind its crash box, so
+                # look for the box before sending the controls anything, and read them with a time limit.
+                $crash = Get-CrashBox $player
+                $type = if ($crash) { $null } else { $W::TextWithin((Control $player.Dialog 11000), 5000) }    # IDC_COMBO1, the video type
+                $dim = if ($crash) { $null } else { $W::TextWithin((Control $player.Dialog $IDC_COMBO5), 5000) }
+                if (-not $crash) { $crash = Get-CrashBox $player }
+                if ($crash) { $problems += "the player reported an unexpected error: $crash" }
+                elseif ($null -eq $type -or $null -eq $dim) { $problems += 'the capture bar did not answer within 5 s' }
+                elseif ($type -ne 'YUY2' -or $dim -notmatch '^720x576') {
+                    $skip = "the device did not open at YUY2 720x576 (type '$type', dimension '$dim')"
+                } else {
+                    Start-Sleep -Seconds 3
+                    $crash = Get-CrashBox $player
+                    if ($crash) { $problems += "the player reported an unexpected error: $crash" }
+                    elseif ($player.Process.HasExited) { $problems += "player exited while previewing, code 0x$('{0:X8}' -f $player.Process.ExitCode)" }
+                    else {
+                        $first = Get-PreviewFrameNumber $player 720 576 (Join-Path $OutDir "$name\preview-1.png")
+                        Start-Sleep -Seconds 1
+                        $second = Get-PreviewFrameNumber $player 720 576 (Join-Path $OutDir "$name\preview-2.png")
+                        $crash = Get-CrashBox $player
+                        Note Gray "$name`: frames $first and $second a second apart"
+                        if ($crash) { $problems += "the player reported an unexpected error: $crash" }
+                        elseif ($first -le 0 -or $second -le 0) { $problems += "preview not showing the camera's picture (frames $first, $second)" }
+                        elseif ($second -le $first) { $problems += "preview frozen at frame $first" }
+                    }
+                }
+            } finally {
+                if ($crash) { Stop-Process -Id $player.Process.Id -Force }
+                elseif (-not $player.Process.HasExited -and -not (Stop-CapturePlayer $player)) { $problems += 'player did not close on WM_CLOSE within 20 s' }
+            }
+            if (-not $skip) {
+                $log = Join-Path $player.Dir 'filtergraph.log'
+                if (-not (Test-Path $log)) { $problems += 'no filtergraph.log' }
+                elseif (-not ((Get-Content $log) -match 'MPC Video Renderer connected to Smart Tee')) {
+                    $problems += 'MPC Video Renderer did not connect to the Smart Tee: ' + ((((Get-Content $log) -match 'Renderer') | Select-Object -Last 2) -join ' / ')
+                }
+            }
+        } catch {
+            $c = Stop-CasePlayers $name
+            if ($c) { $problems += "the player reported an unexpected error while opening: $c" } else { $problems += "$_" }
+        }
+        if ($skip) { $skipped++; Note Yellow "SKIP $name`: $skip" } else { Report $name $problems }
     }
 }
 
