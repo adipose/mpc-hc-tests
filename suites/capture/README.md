@@ -111,6 +111,23 @@ reaches it, since the SeekHead still fits: unfixed fails on the filler,
 fixed passes. ffmpeg plays the unfixed file without a warning, so this case
 is the check.
 
+`preview-mpcvr-cropalign`: the kswdmcap.ax divide-by-zero behind DrDump
+problem 793646, raised on clsid2/mpc-hc#4494. When MPCVR proposes its padded
+stride, the proposal travels through the Smart Tee into the capture driver's
+proxy, and `kswdmcap.ax` checks the proposed `rcSource` alignment by dividing by
+`CropAlignY` without checking it. Devices that report `CropAlignX` and
+`CropAlignY` 0 and an empty `rcSource` take the player down there, called from
+`qcap.dll`, with any MPCVR up to 0.11.1 (dumps from 1.9.22 to 2.8.2). The case
+gives avs-vcamera such a format through its format table (`vcamprobe formats
+set`, no administrator rights: YUY2 704x576, `CropAlign` 0, `rcSource` empty),
+opens the device there with MPCVR as `preview-mpcvr-sd` does, and resets the
+camera to its compiled-in formats afterwards. Same GPU condition as
+`preview-mpcvr-sd`: on a Radeon 780M MPCVR 0.11.1 fails it and MPCVR with the
+proposal made only to a filter that takes its allocator passes; on the Hyper-V
+guests it passes with any MPCVR. Skipped without MPCVR, or without vcamprobe
+(`VCameraProbe` in `testbed.config.psd1`, default `C:\vcamera\vcamprobe.exe`)
+or a camera driver that takes a format table.
+
 ## Running
 
     pwsh -File suites\capture\Invoke-Suite.ps1 -PlayerBinary <exe> -Case record-with-previews
