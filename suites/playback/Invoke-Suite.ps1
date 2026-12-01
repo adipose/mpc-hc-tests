@@ -1570,6 +1570,25 @@ try {
         Complete-Case 'history-exclude-filter' $problems
     }
 
+    # 34a. A line break in a container title does not split the history ini: ledger 81 (patch881). The ini
+    #    writer puts values on one line unescaped and the reader starts a new section at any line beginning
+    #    with '[', so linebreak.mkv's title ("First line", LF, "[Injected]", CR LF, "third=x") used to end
+    #    the Title value at "First line" and leave an [Injected] section with a third=x key, which swallows
+    #    whatever keys follow. The writer now turns CR and LF into spaces. The title is stored only when
+    #    the title bar shows the container title (TitleBarTextTitle=1). The positive check, that the Title
+    #    holds the whole text on one line, keeps the case from passing on a player that stores no title.
+    if (Test-CaseSelected 'history-title-with-line-break') {
+        $c = Invoke-PlayerCase -Name 'history-title-with-line-break' -Clip 'linebreak.mkv' `
+            -Settings @{ KeepHistory = 1; TitleBarTextTitle = 1 }
+        $problems = @(Get-ProcessProblem $c.Run)
+        $history = "$($c.History)`r`n$($c.Ini)"
+        if ($history -notmatch 'linebreak\.mkv') { $problems += 'linebreak.mkv is not in the history' }
+        if ($history -match '(?m)^\[Injected\]') { $problems += 'the history has an [Injected] section, so the title was split across lines' }
+        if ($history -match '(?m)^third=') { $problems += 'the history has a third= key, so the title was split across lines' }
+        if ($history -notmatch '(?m)^Title=First line \[Injected\]\s+third=x\s*$') { $problems += 'no Title=First line [Injected] third=x line, the title on one line' }
+        Complete-Case 'history-title-with-line-break' $problems
+    }
+
     # 35. Closing the player while the first-run "check for updates?" prompt is up must not crash on
     #    exit: clsid2/mpc-hc@92583276c5 (#3989). UpdateChecker::IsAutoUpdateEnabled raises the prompt
     #    -- a modal AfxMessageBox, MB_YESNO, titled with the app name (mpc-hc64, there being no

@@ -106,6 +106,40 @@ TEST(Profile, ReadsLegacyApEncodedBinary)
     EXPECT_EQ(data[2], 0x01);
 }
 
+// The ini is line based and the writer does not escape values, so a line
+// break in a string (a container title with a newline, which reaches the
+// media history) used to end the value early: the rest came back as a junk
+// key, or as a section header that swallowed the keys after it. The writer
+// now turns CR and LF into spaces.
+TEST(Profile, ALineBreakInAStringDoesNotSplitTheIni)
+{
+    const CStringW path = mpctest::TempDir() + L"profile-linebreak.ini";
+
+    {
+        CProfile p(path);
+        p.WriteString(L"MediaHistory\\Entry", L"Filename", L"c:\\clip.mkv");
+        p.WriteString(L"MediaHistory\\Entry", L"Title", L"First line\n[Injected]\r\nthird=x");
+        p.WriteString(L"MediaHistory\\Entry", L"Zlast", L"kept");
+        p.Flush(false);
+    }
+
+    CProfile q(path);
+
+    std::vector<CStringW> roots;
+    q.EnumRootSectionNames(roots);
+    ASSERT_EQ(roots.size(), (size_t)1);
+    EXPECT_EQ(roots[0], L"MediaHistory");
+
+    CStringW s;
+    EXPECT_TRUE(q.ReadString(L"MediaHistory\\Entry", L"Title", s));
+    EXPECT_EQ(s, L"First line [Injected]  third=x");
+    EXPECT_FALSE(q.HasEntry(L"MediaHistory\\Entry", L"third"));
+    EXPECT_FALSE(q.HasEntry(L"Injected", L"third"));
+    // the key written after the title is still in its own section
+    EXPECT_TRUE(q.ReadString(L"MediaHistory\\Entry", L"Zlast", s));
+    EXPECT_EQ(s, L"kept");
+}
+
 // #3979: EnumSectionNames lists the immediate children that were written, and
 // DeleteSection removes one section (and nothing else), durably.
 TEST(Profile, SectionEnumerationAndDeleteSurviveAFlush)

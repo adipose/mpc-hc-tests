@@ -162,6 +162,20 @@ Invoke-FFmpeg $markup @(
     '-metadata', 'title=<img src=x onerror=alert(1)>', '-metadata:s:a:0', 'title=<img src=x onerror=alert(1)>'
 )
 
+# --- linebreak.mkv: stereo.mkv's content with line breaks in the title. ------
+# The segment title is "First line", LF, "[Injected]", CR LF, "third=x": a
+# second line that reads as an ini section header and a third that reads as a
+# key, for the history case. The title reaches the history ini when the title
+# bar shows the container title (TitleBarTextTitle=1).
+$linebreak = Join-Path $OutDir 'linebreak.mkv'
+Invoke-FFmpeg $linebreak @(
+    '-f', 'lavfi', '-i', (Tone 440), '-f', 'lavfi', '-i', (Tone 880),
+    '-filter_complex', "$quad;[0:a][1:a]join=inputs=2:channel_layout=stereo,volume=0.5[a]",
+    '-map', '[v]', '-map', '[a]',
+    '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-preset', 'veryfast', '-c:a', 'pcm_s16le',
+    '-metadata', "title=First line`n[Injected]`r`nthird=x"
+)
+
 # --- subs.mkv: two ASS subtitle tracks; the SECOND carries the default flag. -
 # Each track draws one solid band across the centre of the picture, magenta
 # for track 1 and cyan for track 2, so the colour at the centre of a captured
