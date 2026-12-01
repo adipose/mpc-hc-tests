@@ -36,10 +36,13 @@
 
       preview-with-mpcvr     Preview with MPC Video Renderer as the output
                              renderer. Since clsid2/mpc-hc#4494 capture uses
-                             it (270018c359 had replaced it with EVR-CP): it
-                             must connect, report no crash, and the player
-                             must close (unfixed 2.8.2 hung, #4280). Skipped
-                             without MPCVR\ beside the player.
+                             it from MPCVR 0.11.3 (270018c359 had replaced it
+                             with EVR-CP): then it must connect, and with an
+                             older MPCVR it must not be in the graph. Either
+                             way no crash, and the player must close (unfixed
+                             2.8.2 hung, #4280). The two cases below expect
+                             MPCVR the same way. Skipped without MPCVR\ beside
+                             the player.
 
       preview-mpcvr-sd       The #2424/#2737 crash: open the device at YUY2
                              720x576 with MPCVR. MPCVR must connect to the
@@ -63,9 +66,10 @@
                              capture pin, as for a device with its own preview
                              pin. The player can't build that graph with
                              avs-vcamera, so vcamprobe does, with the MPCVR the
-                             player would use. MPCVR 0.11.2.2657
-                             (VideoRenderer#308) fails it; #309 passes. Skipped
-                             as preview-mpcvr-cropalign.
+                             player would use. MPCVR from 0.11.3 must not
+                             crash; an older one crashes, which passes, since
+                             the player refuses it in capture. Skipped as
+                             preview-mpcvr-cropalign.
 
       bar-float-redock      Float and re-dock the capture bar, the last time
                              with no queued message reaching the bar between
@@ -732,8 +736,9 @@ if ($cases -contains 'record-camera-audio') {
 #
 # Preview with MPC Video Renderer as the output renderer (DSVidRen 14; LastGPUCheck as the playback suite's
 # MPCVR cases set it). From 270018c359 capture replaced MPCVR with EVR-CP, after clsid2/mpc-hc#2424 and
-# #2737 crashed it; clsid2/mpc-hc#4494 allows it again, since MPCVR 0.8.1 and later no longer crash there
-# (preview-mpcvr-sd is that crash). So MPCVR must be tried and connected, the player must keep answering and
+# #2737 crashed it; clsid2/mpc-hc#4494 allows it again from MPCVR 0.11.3, which fixes the kswdmcap.ax crash
+# (preview-mpcvr-cropalign), as 0.8.1 fixed #2424 (preview-mpcvr-sd). With 0.11.3 or later MPCVR must be tried
+# and connected; with an older one it must not be in the graph. Either way the player must keep answering and
 # report no crash, and it must close: unfixed 2.8.2 put MPCVR in the graph by accident (#4280, be66b4b8b1)
 # and hung on close. No recording, so the case does not depend on the #4285 mux fix. Skipped when the player
 # has no MPCVR\ beside it.
@@ -744,6 +749,30 @@ function Test-Mpcvr {
     (Test-Path (Join-Path (Split-Path $PlayerBinary -Parent) 'MPCVR\MpcVideoRenderer64.ax')) -or
         (Test-Path 'Registry::HKEY_CLASSES_ROOT\CLSID\{71F080AA-8661-4093-B15E-4F6903E77D0A}\InprocServer32')
 }
+
+function Get-PlayerMpcvrVersion {
+    # The version of the MPCVR the player will load, by its own rule (MPCVR\ beside it when 0.9 or later, else
+    # the registered one), as a [version] of the first three parts; $null if there is none. The fourth part is a
+    # commit count that differs between upstream and forks, and the player ignores it too.
+    $beside = Join-Path (Split-Path $PlayerBinary -Parent) 'MPCVR\MpcVideoRenderer64.ax'
+    $path = $null
+    if (Test-Path $beside) {
+        $v = (Get-Item $beside).VersionInfo
+        if ([version]('{0}.{1}.{2}' -f $v.FileMajorPart, $v.FileMinorPart, $v.FileBuildPart) -ge [version]'0.9.0') { $path = $beside }
+    }
+    if (-not $path) {
+        $key = 'Registry::HKEY_CLASSES_ROOT\CLSID\{71F080AA-8661-4093-B15E-4F6903E77D0A}\InprocServer32'
+        if (Test-Path $key) { $path = (Get-ItemProperty $key).'(default)' }
+    }
+    if (-not $path -or -not (Test-Path $path)) { return $null }
+    $v = (Get-Item $path).VersionInfo
+    [version]('{0}.{1}.{2}' -f $v.FileMajorPart, $v.FileMinorPart, $v.FileBuildPart)
+}
+
+# The player allows MPCVR in capture only from 0.11.3 (clsid2/mpc-hc#4494): older MPCVR crashes kswdmcap.ax with
+# some devices (preview-mpcvr-cropalign), so the player puts EVR-CP there instead, as it always did before #4494.
+$mpcvrCaptureMin = [version]'0.11.3'
+function Test-MpcvrAllowedInCapture { $v = Get-PlayerMpcvrVersion; $v -and $v -ge $mpcvrCaptureMin }
 
 function Get-CrashBox($Player) {
     # The player's own exception handler reports a fault in a dialog titled "Unexpected error" and the process
@@ -796,8 +825,15 @@ if ($cases -contains 'preview-with-mpcvr') {
             if (-not (Test-Path $log)) { $problems += 'no filtergraph.log' }
             else {
                 $lines = Get-Content $log
-                if (-not ($lines -match 'MPC Video Renderer connected to')) {
-                    $problems += 'MPC Video Renderer is not in the capture graph: ' + ((($lines -match 'Renderer') | Select-Object -Last 2) -join ' / ')
+                $inGraph = [bool]($lines -match 'MPC Video Renderer connected to')
+                if (Test-MpcvrAllowedInCapture) {
+                    if (-not $inGraph) {
+                        $problems += 'MPC Video Renderer is not in the capture graph: ' + ((($lines -match 'Renderer') | Select-Object -Last 2) -join ' / ')
+                    }
+                } elseif ($inGraph) {
+                    $problems += "MPC Video Renderer $(Get-PlayerMpcvrVersion) is in the capture graph, but the player should refuse it before $mpcvrCaptureMin"
+                } else {
+                    Note Gray "$name`: MPCVR $(Get-PlayerMpcvrVersion) is older than $mpcvrCaptureMin, the player used another renderer as it should"
                 }
             }
         } catch {
@@ -915,8 +951,14 @@ function Test-MpcvrAtSavedType {
         if (-not $skip) {
             $log = Join-Path $player.Dir 'filtergraph.log'
             if (-not (Test-Path $log)) { $problems += 'no filtergraph.log' }
-            elseif (-not ((Get-Content $log) -match 'MPC Video Renderer connected to Smart Tee')) {
-                $problems += 'MPC Video Renderer did not connect to the Smart Tee: ' + ((((Get-Content $log) -match 'Renderer') | Select-Object -Last 2) -join ' / ')
+            elseif (Test-MpcvrAllowedInCapture) {
+                if (-not ((Get-Content $log) -match 'MPC Video Renderer connected to Smart Tee')) {
+                    $problems += 'MPC Video Renderer did not connect to the Smart Tee: ' + ((((Get-Content $log) -match 'Renderer') | Select-Object -Last 2) -join ' / ')
+                }
+            } elseif ((Get-Content $log) -match 'MPC Video Renderer connected to') {
+                $problems += "MPC Video Renderer $(Get-PlayerMpcvrVersion) is in the capture graph, but the player should refuse it before $mpcvrCaptureMin"
+            } else {
+                Note Gray "$Name`: MPCVR $(Get-PlayerMpcvrVersion) is older than $mpcvrCaptureMin, the player used another renderer as it should"
             }
         }
     } catch {
@@ -1031,6 +1073,10 @@ if ($cases -contains 'mpcvr-capture-pin-cropalign') {
                     -RedirectStandardOutput (Join-Path $dir 'probe-out.txt') -RedirectStandardError (Join-Path $dir 'probe-err.txt')
                 $null = $p.Handle
                 if (-not $p.WaitForExit(40000)) { Stop-Process -Id $p.Id -Force; $problems += 'vcamprobe hung for 40 s' }
+                elseif ($p.ExitCode -eq -1073741676 -and -not (Test-MpcvrAllowedInCapture)) {
+                    # The renderer has the bug, and the player refuses it in capture for that reason.
+                    Note Gray "$name`: MPCVR before $mpcvrCaptureMin crashes kswdmcap.ax here, as expected; the player refuses it in capture"
+                }
                 elseif ($p.ExitCode -eq -1073741676) { $problems += 'integer divide by zero (0xC0000094): the kswdmcap.ax crash' }
                 elseif ($p.ExitCode -ne 0) {
                     $problems += ('vcamprobe exit 0x{0:X8}: {1}' -f $p.ExitCode, ((Get-Content (Join-Path $dir 'probe-err.txt')) -join ' '))
