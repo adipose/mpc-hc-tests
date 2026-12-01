@@ -59,6 +59,14 @@
                              default C:\vcamera\vcamprobe.exe) or a camera
                              that takes a format table.
 
+      mpcvr-capture-pin-cropalign  The same crash with MPCVR straight on the
+                             capture pin, as for a device with its own preview
+                             pin. The player can't build that graph with
+                             avs-vcamera, so vcamprobe does, with the MPCVR the
+                             player would use. MPCVR 0.11.2.2657
+                             (VideoRenderer#308) fails it; #309 passes. Skipped
+                             as preview-mpcvr-cropalign.
+
       bar-float-redock      Float and re-dock the capture bar, the last time
                              with no queued message reaching the bar between
                              dock and float, then close its floating frame.
@@ -545,7 +553,7 @@ function Read-MkvLayout {
     [pscustomobject]@{ Children = $children; SeekEntries = $entries }
 }
 
-$cases = @('record-with-previews', 'resolution-changes', 'record-camera-audio', 'preview-with-mpcvr', 'preview-mpcvr-sd', 'preview-mpcvr-cropalign', 'preview-after-reselect', 'bar-float-redock', 'record-mkv', 'saved-type-stale-punk')
+$cases = @('record-with-previews', 'resolution-changes', 'record-camera-audio', 'preview-with-mpcvr', 'preview-mpcvr-sd', 'preview-mpcvr-cropalign', 'mpcvr-capture-pin-cropalign', 'preview-after-reselect', 'bar-float-redock', 'record-mkv', 'saved-type-stale-punk')
 if ($Case) { $cases = $cases | Where-Object { $n = $_; $Case | Where-Object { $n -like $_ } } }
 
 # --- record-with-previews, record-camera-audio --------------------------------------------
@@ -968,6 +976,72 @@ if ($cases -contains 'preview-mpcvr-cropalign') {
             } finally {
                 & $vcamProbe formats reset --device $video.FriendlyName 2>&1 | Out-Null
             }
+        }
+    }
+}
+
+# --- mpcvr-capture-pin-cropalign ----------------------------------------------------------------
+#
+# The same divide-by-zero with MPCVR straight on the capture pin, with no Smart Tee: that is the preview graph for
+# a device with a preview pin of its own. ksproxy then uses MPCVR's allocator, so MPCVR with only
+# Aleksoid1978/VideoRenderer#308 (0.11.2.2657) still makes its proposal from GetAllocator and crashes here;
+# VideoRenderer#309 skips the proposal for a ksproxy pin. avs-vcamera has no preview pin, so the player cannot
+# build that graph with it: vcamprobe builds it instead, with the MPCVR the player would use (MPCVR\ beside it,
+# registered for the current user for the run, or else the registered one), at the format table of
+# preview-mpcvr-cropalign. Needs a GPU that pads the row, as that case does. Skipped without MPCVR or vcamprobe,
+# or when the current user already has an MPCVR registration of their own.
+
+if ($cases -contains 'mpcvr-capture-pin-cropalign') {
+    $name = 'mpcvr-capture-pin-cropalign'
+    $vcamProbe = if ($cfg.ContainsKey('VCameraProbe')) { $cfg.VCameraProbe } else { 'C:\vcamera\vcamprobe.exe' }
+    $mpcvrClsid = '{71F080AA-8661-4093-B15E-4F6903E77D0A}'
+    $userKey = "HKCU:\Software\Classes\CLSID\$mpcvrClsid"
+    $besidePlayer = Join-Path (Split-Path $PlayerBinary -Parent) 'MPCVR\MpcVideoRenderer64.ax'
+    if (-not (Test-Mpcvr)) {
+        $skipped++; Note Yellow "SKIP $name`: no MPCVR\MpcVideoRenderer64.ax beside $PlayerBinary and none registered"
+    } elseif (-not (Test-Path $vcamProbe)) {
+        $skipped++; Note Yellow "SKIP $name`: no $vcamProbe to set the camera's formats"
+    } elseif ((Test-Path $besidePlayer) -and (Test-Path $userKey)) {
+        $skipped++; Note Yellow "SKIP $name`: the current user already registers MPCVR ($userKey), not overwriting it"
+    } else {
+        $dir = Join-Path $OutDir $name
+        New-Item -ItemType Directory -Force $dir | Out-Null
+        $table = Join-Path $dir 'formats.txt'
+        'vih YUY2 704x576 25 tff rect=none cropalign=0 standard=pal   # like the devices in DrDump problem 793646' |
+            Set-Content $table -Encoding ascii
+        $set = & $vcamProbe formats set $table --device $video.FriendlyName 2>&1 | Out-String
+        if ($LASTEXITCODE -ne 0) {
+            $skipped++; Note Yellow "SKIP $name`: the camera did not take a format table ($($set.Trim()))"
+        } else {
+            $registered = $false
+            $problems = @()
+            try {
+                if (Test-Path $besidePlayer) {
+                    New-Item "$userKey\InprocServer32" -Force | Out-Null
+                    $registered = $true
+                    Set-ItemProperty "$userKey\InprocServer32" '(default)' $besidePlayer
+                    Set-ItemProperty "$userKey\InprocServer32" 'ThreadingModel' 'Both'
+                }
+                $ax = (Get-ItemProperty "Registry::HKEY_CLASSES_ROOT\CLSID\$mpcvrClsid\InprocServer32").'(default)'
+                Note Gray "$name`: MPCVR $((Get-Item $ax).VersionInfo.FileVersion)"
+                # Start-Process joins the arguments without quoting them, and the device name has spaces.
+                $a = @('record', ('"{0}"' -f (Join-Path $dir 'probe.avi')), '--seconds', '4', '--size', '704x576', '--format', 'YUY2',
+                       '--device', ('"{0}"' -f $video.FriendlyName), '--renderer', $mpcvrClsid, '--connect-direct')
+                $p = Start-Process $vcamProbe -ArgumentList $a -PassThru -NoNewWindow `
+                    -RedirectStandardOutput (Join-Path $dir 'probe-out.txt') -RedirectStandardError (Join-Path $dir 'probe-err.txt')
+                $null = $p.Handle
+                if (-not $p.WaitForExit(40000)) { Stop-Process -Id $p.Id -Force; $problems += 'vcamprobe hung for 40 s' }
+                elseif ($p.ExitCode -eq -1073741676) { $problems += 'integer divide by zero (0xC0000094): the kswdmcap.ax crash' }
+                elseif ($p.ExitCode -ne 0) {
+                    $problems += ('vcamprobe exit 0x{0:X8}: {1}' -f $p.ExitCode, ((Get-Content (Join-Path $dir 'probe-err.txt')) -join ' '))
+                } elseif (-not ((Get-Content (Join-Path $dir 'probe-out.txt')) -match '"connection": "Capture.Capture -> Renderer')) {
+                    $problems += 'MPCVR did not connect straight to the capture pin'
+                }
+            } finally {
+                if ($registered) { Remove-Item $userKey -Recurse -Force }
+                & $vcamProbe formats reset --device $video.FriendlyName 2>&1 | Out-Null
+            }
+            Report $name $problems
         }
     }
 }
