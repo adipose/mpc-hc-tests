@@ -170,7 +170,7 @@ try {
     Copy-Item -ToSession $session $zip 'C:\mpc-test\player.zip' -Force
     Copy-Item -ToSession $session (Join-Path $PSScriptRoot 'Run-PlayerCase.guest.ps1') 'C:\mpc-test\' -Force
     Copy-Item -ToSession $session (Join-Path $PSScriptRoot 'Run-ApiCase.guest.ps1') 'C:\mpc-test\' -Force
-    Get-ChildItem $media -File | Where-Object { $_.Extension -in '.mkv', '.mp4', '.ass', '.wav', '.png', '.flac', '.rar', '.dsm' } | ForEach-Object { Copy-Item -ToSession $session $_.FullName 'C:\mpc-test\media\' -Force }
+    Get-ChildItem $media -File | Where-Object { $_.Extension -in '.mkv', '.mp4', '.ass', '.wav', '.png', '.flac', '.rar', '.dsm', '.mp3', '.m4a' } | ForEach-Object { Copy-Item -ToSession $session $_.FullName 'C:\mpc-test\media\' -Force }
     $haveDvd = Test-Path (Join-Path $SampleDvd 'VIDEO_TS\VIDEO_TS.IFO')
     if ($haveDvd) {
         Invoke-Command -Session $session { if (-not (Test-Path 'C:\mpc-test\media\dvd\VIDEO_TS')) { New-Item -ItemType Directory 'C:\mpc-test\media\dvd\VIDEO_TS' | Out-Null } }
@@ -3021,6 +3021,58 @@ try {
             }
         }
         Complete-Case 'vertical-align-applies-at-once' $problems
+    }
+
+    # 78. The album tag in the information bar and in Windows' media overlay: #4497. IAMMediaContent has no album,
+    #    so the player read none; the fix asks the splitter's IPropertyBag for "album", which LAV Splitter answers
+    #    from ffmpeg's container metadata (ID3v2 TALB, FLAC ALBUM, MP4 (c)alb). Each clip plays with the
+    #    information bar shown (ControlState 23) and SMTC on; at 4 s the bar's lines and the overlay's sessions are
+    #    read. The three tagged clips must have an Album line saying "Sine Sessions" right after Author, and the
+    #    overlay's AlbumTitle the same; noalbum.mp3 (title and artist, no album) must have neither. Unfixed
+    #    (develop 760caa2541): Title and Author but no Album line, and an empty AlbumTitle.
+    #    The overlay part skips, with the reason, when the session manager cannot be read on the guest or holds
+    #    no session for the player, since that says nothing about the player's album.
+    $albumBar = Test-CaseSelected 'album-in-info-bar'
+    $albumSmtc = Test-CaseSelected 'album-in-media-overlay'
+    if ($albumBar -or $albumSmtc) {
+        $barProblems = @(); $smtcProblems = @(); $smtcSkip = $null
+        foreach ($clip in 'album.mp3', 'album.flac', 'album.m4a', 'noalbum.mp3') {
+            $tags = $clips.clips.$clip.tags
+            $c = Invoke-PlayerCase -Name "album-$($clip -replace '\.', '-')" -Clip $clip -Switches '/play' `
+                -Settings @{ ControlState = 23; UseSMTC = 1 } -ControlAt '4:ibar:10020,4.2:smtc:0' -CloseAtSec 6
+            $exitProblem = Get-ProcessProblem $c.Run
+            if ($exitProblem) { $barProblems += "${clip}: $exitProblem" }
+            $bar = @($c.Run.controls) | Where-Object { $_.op -eq 'ibar' } | Select-Object -First 1
+            $smtc = @($c.Run.controls) | Where-Object { $_.op -eq 'smtc' } | Select-Object -First 1
+            if (-not $bar -or -not $bar.found) { $barProblems += "${clip}: the information bar was not found" }
+            else {
+                $labels = @($bar.lines | ForEach-Object { $_.label })
+                Note Gray ("      {0}: {1}" -f $clip, (($bar.lines | ForEach-Object { "$($_.label)='$($_.info)'" }) -join ', '))
+                $author = [array]::IndexOf($labels, 'Author')
+                $album = [array]::IndexOf($labels, 'Album')
+                if ($author -lt 0) { $barProblems += "${clip}: no Author line, so the bar did not get the tags at all" }
+                elseif ($tags.album) {
+                    if ($album -lt 0) { $barProblems += "${clip}: no Album line" }
+                    elseif ($album -ne $author + 1) { $barProblems += "${clip}: the Album line is line $album, not right after Author (line $author)" }
+                    elseif ($bar.lines[$album].info -ne $tags.album) { $barProblems += "${clip}: the Album line says '$($bar.lines[$album].info)', expected '$($tags.album)'" }
+                } elseif ($album -ge 0) { $barProblems += "${clip}: an Album line ('$($bar.lines[$album].info)') for a file with no album tag" }
+            }
+            if (-not $smtc) { $smtcSkip = "${clip}: no overlay reading was taken" }
+            elseif ($smtc.error) { $smtcSkip = "the media session manager could not be read on this guest: $($smtc.error)" }
+            else {
+                $mine = @($smtc.sessions | Where-Object { $_.app -like '*mpc-hc64*' -and $_.title -eq $tags.title })
+                if ($mine.Count -eq 0) { $smtcSkip = "${clip}: the overlay holds no session for the player with its title ($(@($smtc.sessions).Count) session(s) in all)" }
+                else {
+                    Note Gray ("      {0} overlay: title='{1}' artist='{2}' album='{3}'" -f $clip, $mine[0].title, $mine[0].artist, $mine[0].album)
+                    if ($mine[0].album -ne $tags.album) { $smtcProblems += "${clip}: the overlay's AlbumTitle is '$($mine[0].album)', expected '$($tags.album)'" }
+                }
+            }
+        }
+        if ($albumBar) { Complete-Case 'album-in-info-bar' $barProblems }
+        if ($albumSmtc) {
+            if ($smtcSkip -and -not $smtcProblems) { $skipped++; Note Yellow "skipped album-in-media-overlay: $smtcSkip" }
+            else { Complete-Case 'album-in-media-overlay' $smtcProblems }
+        }
     }
 }
 finally {

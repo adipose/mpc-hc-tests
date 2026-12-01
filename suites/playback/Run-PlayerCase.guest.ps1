@@ -90,6 +90,9 @@ param(
                                          # <sec>:vrows:59648 records which rows of the video pane hold
                                          # picture (first and last non-black row a quarter of the way in),
                                          # read from the screen, so nothing may cover the pane.
+                                         # <sec>:smtc:0 records every media session Windows' media
+                                         # overlay holds, as "sessions", a list of {app, title,
+                                         # artist, album}.
                                          # Decimal. Recorded under "controls".
     [int] $PluggedScale = 0              # non-zero: before the player starts, set the display scale of the one
                                          # monitor that is not the primary (the plugged virtual one) to this
@@ -621,6 +624,32 @@ function Invoke-ControlStep {
         }
         [void] [MpcTest.User32]::EnumWindows($top, [IntPtr]::Zero)
         return [ordered]@{ at = $Step.at; op = 'tips'; ctrl = 0; tips = @($tips) }
+    }
+    if ($Step.op -eq 'smtc') {
+        # <sec>:smtc:0, no control: what Windows' media overlay holds, read through
+        # GlobalSystemMediaTransportControlsSessionManager (Windows 10 1809+), as "sessions", a list of
+        # {app, title, artist, album}, one per media session on the desktop. This runner is Windows PowerShell,
+        # which projects WinRT types. "error" says why nothing could be read; each wait is capped at 5 s.
+        $sessions = [System.Collections.Generic.List[object]]::new(); $err = $null
+        try {
+            Add-Type -AssemblyName System.Runtime.WindowsRuntime
+            $asTask = @([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object {
+                $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1' })[0]
+            $await = {
+                param($Operation, [Type] $Type)
+                $task = $asTask.MakeGenericMethod($Type).Invoke($null, @($Operation))
+                if (-not $task.Wait(5000)) { throw "$($Type.Name) did not answer within 5 s" }
+                $task.Result
+            }
+            $managerType = [Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager, Windows.Media.Control, ContentType = WindowsRuntime]
+            $propsType = [Windows.Media.Control.GlobalSystemMediaTransportControlsSessionMediaProperties, Windows.Media.Control, ContentType = WindowsRuntime]
+            $manager = & $await ($managerType::RequestAsync()) $managerType
+            foreach ($s in $manager.GetSessions()) {
+                $p = & $await ($s.TryGetMediaPropertiesAsync()) $propsType
+                $sessions.Add([ordered]@{ app = $s.SourceAppUserModelId; title = $p.Title; artist = $p.Artist; album = $p.AlbumTitle })
+            }
+        } catch { $err = $_.Exception.Message }
+        return [ordered]@{ at = $Step.at; op = 'smtc'; ctrl = 0; sessions = @($sessions); error = $err }
     }
     # fprobe is a probe of a control in the player's own frame (its status bar, its toolbars) rather than in a dialog;
     # sbar captures the bar such a control sits in, redraw repaints it.

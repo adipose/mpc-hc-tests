@@ -344,6 +344,17 @@ Invoke-FFmpeg $rg @(
     '-metadata', 'REPLAYGAIN_TRACK_GAIN=-6.00 dB'
 )
 
+# --- album.mp3/.flac/.m4a, noalbum.mp3: 10 s of 440 Hz, tagged -------------
+# For the album cases (#4497): the same title, artist and album in an ID3v2
+# TALB, a FLAC ALBUM comment and an MP4 (c)alb atom, which ffmpeg all calls
+# "album". noalbum.mp3 has the title and artist but no album, so its
+# information bar still has lines and only the Album line must be missing.
+$albumTags = @('-metadata', 'title=Tone Study', '-metadata', 'artist=Test Ensemble')
+foreach ($ext in 'mp3', 'flac', 'm4a') {
+    Invoke-FFmpeg (Join-Path $OutDir "album.$ext") (@('-f', 'lavfi', '-i', (Tone 440 10), '-map_metadata', '-1', '-fflags', '+bitexact') + $albumTags + @('-metadata', 'album=Sine Sessions'))
+}
+Invoke-FFmpeg (Join-Path $OutDir 'noalbum.mp3') (@('-f', 'lavfi', '-i', (Tone 440 10), '-map_metadata', '-1', '-fflags', '+bitexact') + $albumTags)
+
 # --- subshift.mkv: long.mkv with an SRT track holding a cue every second ----
 # (default) and the cyan band ASS as track 2. "Next subtitle" on the SRT track
 # leaves an index into the Subresync bar's list; with RenderSSAUsingLibass=1
@@ -549,6 +560,10 @@ $clips = [ordered]@{
             audio   = @([ordered]@{ track = 1; default = $true; tones = @(440, 440) })
             replayGainTrackDb = -6.0
         }
+        'album.mp3'   = [ordered]@{ seconds = 10; tags = [ordered]@{ title = 'Tone Study'; artist = 'Test Ensemble'; album = 'Sine Sessions' } }
+        'album.flac'  = [ordered]@{ seconds = 10; tags = [ordered]@{ title = 'Tone Study'; artist = 'Test Ensemble'; album = 'Sine Sessions' } }
+        'album.m4a'   = [ordered]@{ seconds = 10; tags = [ordered]@{ title = 'Tone Study'; artist = 'Test Ensemble'; album = 'Sine Sessions' } }
+        'noalbum.mp3' = [ordered]@{ seconds = 10; tags = [ordered]@{ title = 'Tone Study'; artist = 'Test Ensemble'; album = '' } }
         'tail.dsm' = [ordered]@{
             audio = @([ordered]@{ track = 1; default = $true; tones = @(440, 880) })
             note  = 'PCM in DSM, two zero bytes after the last packet'
