@@ -94,6 +94,7 @@
     <ClCompile Include="test_RenderingCacheGrowth.cpp" />
     <ClCompile Include="test_RtsFontCache.cpp" />
     <ClCompile Include="test_RtsRoundedBox.cpp" />
+    <ClCompile Include="test_RtsStyleOverride.cpp" />
     <ClCompile Include="test_SubPicMatrix.cpp" />
     <ClCompile Include="test_SubPicQueue.cpp" />
     <ClCompile Include="test_TextFile.cpp" />
