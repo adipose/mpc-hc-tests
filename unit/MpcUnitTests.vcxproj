@@ -122,6 +122,11 @@
          and clamp, split out of CVideoGeometry and CPnSPresetsDlg so it has
          no frame dependency; CString comes from this PCH. -->
     <ClCompile Include="..\..\src\mpc-hc\PanNScan.cpp" />
+    <!-- CCommandLine::UnpackCommandLine and IsOnYDLWhitelist (ledger S8),
+         moved out of CommandLine.cpp, which includes MainFrm.h, so they build
+         without the frame; CommandLine.h needs only CString and std::list. -->
+    <ClCompile Include="..\..\src\mpc-hc\CommandLineParse.cpp" />
+    <ClCompile Include="test_CommandLineParse.cpp" />
     <ClCompile Include="test_Profile.cpp" />
     <ClCompile Include="test_CoverArt.cpp" />
     <ClCompile Include="test_PanNScan.cpp" />
