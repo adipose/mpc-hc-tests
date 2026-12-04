@@ -149,6 +149,42 @@ public class MouseRig {
     r.L = a.X; r.T = a.Y; r.R = b.X; r.B = b.Y;
     return r;
   }
+  // A list view cell's text from another process: LVM_GETITEMTEXTW fills a buffer the LVITEMW points at, so
+  // both are allocated in the list's process. Works for an owner-data list too, whose parent copies the text
+  // into that buffer on LVN_GETDISPINFO. null when the process cannot be opened.
+  [DllImport("kernel32.dll")] static extern bool WriteProcessMemory(IntPtr p, IntPtr a, byte[] b, IntPtr n, out IntPtr w);
+  [DllImport("kernel32.dll")] static extern bool ReadProcessMemory(IntPtr p, IntPtr a, byte[] b, IntPtr n, out IntPtr r);
+  public static string ListItemText(IntPtr list, int item, int sub) {
+    uint pid; GetWindowThreadProcessId(list, out pid);
+    IntPtr hp = OpenProcess(0x0008 | 0x0010 | 0x0020 | 0x0400, false, pid);
+    if (hp == IntPtr.Zero) return null;
+    const int itemSize = 88, chars = 520;                                           // sizeof(LVITEMW) on x64
+    IntPtr mem = VirtualAllocEx(hp, IntPtr.Zero, (IntPtr)(itemSize + chars * 2), 0x3000, 4);
+    string s = null;
+    if (mem != IntPtr.Zero) {
+      byte[] lv = new byte[itemSize]; IntPtr n;
+      BitConverter.GetBytes(1).CopyTo(lv, 0);                                       // mask = LVIF_TEXT
+      BitConverter.GetBytes(item).CopyTo(lv, 4);
+      BitConverter.GetBytes(sub).CopyTo(lv, 8);
+      BitConverter.GetBytes(mem.ToInt64() + itemSize).CopyTo(lv, 24);              // pszText
+      BitConverter.GetBytes(chars).CopyTo(lv, 32);                                  // cchTextMax
+      WriteProcessMemory(hp, mem, lv, (IntPtr)itemSize, out n);
+      int len = SendMessage(list, 0x1073, (IntPtr)item, mem).ToInt32();             // LVM_GETITEMTEXTW
+      byte[] text = new byte[chars * 2];
+      ReadProcessMemory(hp, (IntPtr)(mem.ToInt64() + itemSize), text, (IntPtr)text.Length, out n);
+      s = Encoding.Unicode.GetString(text, 0, Math.Max(0, Math.Min(len, chars - 1)) * 2);
+      VirtualFreeEx(hp, mem, IntPtr.Zero, 0x8000);
+    }
+    CloseHandle(hp);
+    return s;
+  }
+  // Every row's first column, in order.
+  public static string[] ListItems(IntPtr list) {
+    int count = SendMessage(list, 0x1004, IntPtr.Zero, IntPtr.Zero).ToInt32();    // LVM_GETITEMCOUNT
+    List<string> l = new List<string>();
+    for (int i = 0; i < count; i++) l.Add(ListItemText(list, i, 0));
+    return l.ToArray();
+  }
   // A RECT another process's control fills in for a message that takes a pointer to one in lParam, such
   // as TBM_GETTHUMBRECT (0x0419) or TBM_GETCHANNELRECT (0x041A). In the control's client coordinates, as
   // the message returns it; an empty rect when the process cannot be opened.
@@ -330,4 +366,120 @@ function Start-TargetWindow {
     [void][MouseRig]::MoveTo($wr.L + 120, $wr.T + 12); Start-Sleep -Milliseconds 200
     [void][MouseRig]::Click(); Start-Sleep -Milliseconds 400
     [pscustomobject]@{ Process = $proc; Root = $root; Rect = $wr; Foreground = ([MouseRig]::GetForegroundWindow() -eq $root) }
+}
+
+# A real OLE drag of files (CF_HDROP) from a window of our own to a point on the screen: what Explorer does
+# when a user drags files onto the player. The player's drop targets are COleDropTargets, which a posted
+# WM_DROPFILES never reaches, so this is the only way to drive them.
+#
+# ole32's drag loop runs on the thread that calls DoDragDrop and reads the mouse through a window it captures
+# with; capture only works for the foreground thread, and the loop only sees input that window is sent. So the
+# source is a small topmost form on an STA thread of its own: it is brought to the foreground, the real left
+# button goes down on it, and DoDragDrop starts from there, while a background thread glides the pointer to the
+# target, hovers so the target sees DragOver, and lets the button go. Pressing the button over the target
+# instead activates the target and the drag never starts. With -Ctrl, Ctrl goes down before the button and up
+# after the drop, since the source's QueryContinueDrag and the target's dwKeyState both read the live state.
+#
+# The result counts the source's own callbacks: a drag that ole32 never ran has QueryContinue 0, which is the
+# difference between "the player ignored the drop" and "nothing was dropped".
+Add-Type -ReferencedAssemblies System.Windows.Forms, System.Drawing @'
+using System;
+using System.Threading;
+using System.Drawing;
+using System.Windows.Forms;
+using System.Runtime.InteropServices;
+public class DragResult {
+  public bool Foreground; public bool MouseDown; public bool Finished; public int Effect = -1;
+  public int QueryContinue; public int Feedback; public string UnderTarget = ""; public string Error = "";
+}
+public static class DragRig {
+  [StructLayout(LayoutKind.Sequential)] struct MI { public int dx, dy; public uint data, flags, time; public IntPtr extra; }
+  [StructLayout(LayoutKind.Sequential)] struct IN { public uint type; public MI mi; }
+  [StructLayout(LayoutKind.Sequential)] struct KI { public ushort vk, scan; public uint flags, time; public IntPtr extra; }
+  [StructLayout(LayoutKind.Sequential, Size=40)] struct KIN { public uint type; public KI ki; }
+  [StructLayout(LayoutKind.Sequential)] struct PT { public int X, Y; }
+  [DllImport("user32.dll")] static extern uint SendInput(uint n, IN[] i, int size);
+  [DllImport("user32.dll")] static extern uint SendInput(uint n, KIN[] i, int size);
+  [DllImport("user32.dll")] static extern uint MapVirtualKey(uint vk, uint t);
+  [DllImport("user32.dll")] static extern int GetSystemMetrics(int i);
+  [DllImport("user32.dll")] static extern bool SetForegroundWindow(IntPtr h);
+  [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
+  [DllImport("user32.dll")] static extern IntPtr WindowFromPoint(PT p);
+  [DllImport("user32.dll", CharSet=CharSet.Unicode)] static extern int GetClassName(IntPtr h, System.Text.StringBuilder s, int n);
+
+  static void Mouse(uint flags, int x, int y) {
+    IN i = new IN(); i.mi.flags = flags;
+    if ((flags & 0x8000) != 0) {
+      i.mi.dx = (int)(((long)x * 65535) / (GetSystemMetrics(0) - 1));
+      i.mi.dy = (int)(((long)y * 65535) / (GetSystemMetrics(1) - 1));
+    }
+    SendInput(1, new IN[] { i }, Marshal.SizeOf(typeof(IN)));
+  }
+  static void MoveTo(int x, int y) { Mouse(0x0001 | 0x8000, x, y); }
+  static void Key(ushort vk, bool up) {
+    KIN k = new KIN(); k.type = 1; k.ki.vk = vk; k.ki.scan = (ushort)MapVirtualKey(vk, 0); k.ki.flags = up ? 2u : 0u;
+    SendInput(1, new KIN[] { k }, Marshal.SizeOf(typeof(KIN)));
+  }
+  static void Pump(int ms) { DateTime end = DateTime.Now.AddMilliseconds(ms); while (DateTime.Now < end) { Application.DoEvents(); Thread.Sleep(10); } }
+  static string ClassAt(int x, int y) {
+    PT p = new PT(); p.X = x; p.Y = y; System.Text.StringBuilder sb = new System.Text.StringBuilder(256);
+    GetClassName(WindowFromPoint(p), sb, 256); return sb.ToString();
+  }
+
+  // files: absolute paths. (sx, sy): where the source window sits, away from the target. (tx, ty): the drop
+  // point. hoverMs: how long the pointer moves about over the target before the button goes up.
+  public static DragResult DragFiles(string[] files, int sx, int sy, int tx, int ty, bool ctrl, int hoverMs, int timeoutMs) {
+    DragResult r = new DragResult();
+    Thread t = new Thread(delegate() {
+      try { Run(r, files, sx, sy, tx, ty, ctrl, hoverMs); } catch (Exception e) { r.Error = e.Message; }
+    });
+    t.SetApartmentState(ApartmentState.STA); t.IsBackground = true; t.Start();
+    if (!t.Join(timeoutMs)) {
+      r.Error = "DoDragDrop did not return within " + timeoutMs + " ms";
+      Mouse(0x0004, 0, 0); if (ctrl) Key(0x11, true);
+    }
+    return r;
+  }
+
+  static void Run(DragResult r, string[] files, int sx, int sy, int tx, int ty, bool ctrl, int hoverMs) {
+    Form f = new Form();
+    f.FormBorderStyle = FormBorderStyle.None; f.StartPosition = FormStartPosition.Manual; f.ShowInTaskbar = false;
+    f.TopMost = true; f.BackColor = Color.DarkOrange; f.Bounds = new Rectangle(sx - 60, sy - 40, 120, 80);
+    f.MouseDown += delegate { r.MouseDown = true; };
+    f.QueryContinueDrag += delegate { r.QueryContinue++; };
+    f.GiveFeedback += delegate { r.Feedback++; };
+    f.Show(); Pump(300);
+    SetForegroundWindow(f.Handle); Pump(300);
+    r.Foreground = GetForegroundWindow() == f.Handle;
+    MoveTo(sx, sy); Pump(200);
+    if (ctrl) { Key(0x11, false); Pump(100); }
+    Mouse(0x0002, 0, 0);
+    for (int i = 0; i < 100 && !r.MouseDown; i++) Pump(10);
+
+    Thread glide = new Thread(delegate() {
+      Thread.Sleep(250);
+      // the first few pixels are what tells ole32 a drag has begun
+      for (int i = 1; i <= 30; i++) { MoveTo(sx + (tx - sx) * i / 30, sy + (ty - sy) * i / 30); Thread.Sleep(25); }
+      for (int i = 0; i < hoverMs / 100; i++) { MoveTo(tx + (i % 2), ty + (i % 2)); Thread.Sleep(100); }
+      MoveTo(tx, ty); Thread.Sleep(100);
+      r.UnderTarget = ClassAt(tx, ty);
+      Mouse(0x0004, 0, 0);
+    });
+    glide.IsBackground = true; glide.Start();
+
+    DataObject data = new DataObject();
+    data.SetData(DataFormats.FileDrop, files);
+    r.Effect = (int)f.DoDragDrop(data, DragDropEffects.Copy | DragDropEffects.Move | DragDropEffects.Link);
+    r.Finished = true;
+    glide.Join(2000);
+    if (ctrl) Key(0x11, true);
+    f.Close(); f.Dispose();
+  }
+}
+'@
+
+# One drag of -Files from a source window at (-FromX, -FromY) to (-ToX, -ToY). Returns the DragResult.
+function Invoke-FileDrag {
+    param([string[]] $Files, [int] $FromX, [int] $FromY, [int] $ToX, [int] $ToY, [switch] $Ctrl, [int] $HoverMs = 800, [int] $TimeoutMs = 20000)
+    [DragRig]::DragFiles($Files, $FromX, $FromY, $ToX, $ToY, [bool]$Ctrl, $HoverMs, $TimeoutMs)
 }

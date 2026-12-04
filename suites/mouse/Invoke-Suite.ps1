@@ -55,13 +55,14 @@ param(
     [string] $VMName = '',
     [string] $OutDir = (Join-Path $PSScriptRoot 'results'),
     [string] $PlayerBinary,
-    [string[]] $Case          # wildcards against case names; empty runs everything
+    [string[]] $Case,         # wildcards against case names; empty runs everything
+    [switch] $AimOff          # drop cases: every drop lands on the desktop beside the player, so each must fail
 )
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
-$description = 'Real mouse input in the console session; asserts on what the screen showed (combo box hover, #4276; playlist input, #3844 #3885; Keys page editing, #3853, and Esc in its text cells; D3D9 device selection on a one-adapter guest, #4033; rounded corners checkbox, #4361; alpha slider thumbs on reopen, #4384; controls injected into the dark file dialog, #4281; playlist inline edit, docked panels and window sizing, #4279; no basic frame across fullscreen toggles, #4330)'
+$description = 'Real mouse input in the console session; asserts on what the screen showed (combo box hover, #4276; playlist input, #3844 #3885; Keys page editing, #3853, and Esc in its text cells; D3D9 device selection on a one-adapter guest, #4033; rounded corners checkbox, #4361; alpha slider thumbs on reopen, #4384; controls injected into the dark file dialog, #4281; playlist inline edit, docked panels and window sizing, #4279; no basic frame across fullscreen toggles, #4330; files dragged onto the video and the playlist, ledger S9)'
 $testsRoot = (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path
 $repoRoot = Split-Path $testsRoot -Parent
 $transport = Join-Path $testsRoot 'emulator\tools\GuestTransport.ps1'
@@ -133,6 +134,7 @@ $idButton1      = Get-ResourceId 'IDC_BUTTON1' 11120          # Output page gear
 $idResetButton  = Get-ResourceId 'IDC_RESET' 22004            # Reset in the renderer settings popup
 $idOpenDir      = Get-ResourceId 'ID_FILE_OPENDIRECTORY' 33208   # the folder picker, which carries an injected check box
 $idPlayerTime   = Get-ResourceId 'IDC_PLAYERTIME' 12027       # the status bar's time label, whose parent is the bar
+$idPlayerStatus = Get-ResourceId 'IDC_PLAYERSTATUS' 12026     # the status bar's message label
 $idInfoBar      = Get-ResourceId 'IDD_PLAYERINFOBAR' 10020    # the information bar (View > Information)
 $idPlayPause    = Get-ResourceId 'ID_PLAY_PAUSE' 888
 $idSubStylePage = Get-ResourceId 'IDD_PPAGESUBSTYLE' 10033
@@ -269,7 +271,7 @@ try {
         foreach ($d in 'C:\mpc-test', 'C:\mpc-test\mouse', 'C:\mpc-test\mouse\out') { if (-not (Test-Path $d)) { New-Item -ItemType Directory $d | Out-Null } }
     }
     Copy-Item -ToSession $session $zip 'C:\mpc-test\mouse\player.zip' -Force
-    foreach ($f in 'MouseInput.guest.ps1', 'Run-ComboHoverCase.guest.ps1', 'Run-PlaylistInputCase.guest.ps1', 'Run-KeysEditCase.guest.ps1', 'Run-ShaderPresetCase.guest.ps1', 'Run-MediaTypeCase.guest.ps1', 'Run-OptionsThemeCase.guest.ps1', 'Run-FileDialogThemeCase.guest.ps1', 'Run-StatusTipCase.guest.ps1', 'Run-InfoBarHoverCase.guest.ps1', 'Run-PlayerWindowCase.guest.ps1', 'Run-FullscreenFrameCase.guest.ps1', 'Run-MenuReloadCase.guest.ps1', 'Run-EditMenuLeakCase.guest.ps1', 'Run-HighContrastCase.guest.ps1', 'Run-MenuContentCase.guest.ps1') { Copy-Item -ToSession $session (Join-Path $PSScriptRoot $f) 'C:\mpc-test\mouse\' -Force }
+    foreach ($f in 'MouseInput.guest.ps1', 'Run-ComboHoverCase.guest.ps1', 'Run-PlaylistInputCase.guest.ps1', 'Run-KeysEditCase.guest.ps1', 'Run-ShaderPresetCase.guest.ps1', 'Run-MediaTypeCase.guest.ps1', 'Run-OptionsThemeCase.guest.ps1', 'Run-FileDialogThemeCase.guest.ps1', 'Run-StatusTipCase.guest.ps1', 'Run-InfoBarHoverCase.guest.ps1', 'Run-PlayerWindowCase.guest.ps1', 'Run-FullscreenFrameCase.guest.ps1', 'Run-MenuReloadCase.guest.ps1', 'Run-EditMenuLeakCase.guest.ps1', 'Run-HighContrastCase.guest.ps1', 'Run-MenuContentCase.guest.ps1', 'Run-DropCase.guest.ps1') { Copy-Item -ToSession $session (Join-Path $PSScriptRoot $f) 'C:\mpc-test\mouse\' -Force }
     # The fullscreen frame cases record the screen on the guest with the host's ffmpeg.
     $ffmpegExe = (Get-Command ffmpeg -ErrorAction SilentlyContinue).Source
     if ($ffmpegExe) { Copy-Item -ToSession $session $ffmpegExe 'C:\mpc-test\mouse\ffmpeg.exe' -Force }
@@ -309,6 +311,14 @@ try {
             Copy-Item 'C:\mpc-test\mouse\pw-short.mkv' "$pw\alpha.mkv"
             Copy-Item 'C:\mpc-test\mouse\pw-long.mkv' "$pw\bravo.mkv"
             Copy-Item 'C:\mpc-test\mouse\pw-long.mkv' "$pw\charlie.mkv"
+            # The drop cases: five clips to drag, a folder of two more, and a subtitle whose name matches none
+            # of them, so nothing loads it but the drop.
+            $dr = 'C:\mpc-test\mouse\media\drop'
+            if (Test-Path $dr) { Remove-Item $dr -Recurse -Force }
+            New-Item -ItemType Directory -Force "$dr\folder" | Out-Null
+            foreach ($n in 'one', 'two', 'three', 'four', 'five') { Copy-Item 'C:\mpc-test\mouse\pw-long.mkv' "$dr\$n.mkv" }
+            foreach ($n in 'six', 'seven') { Copy-Item 'C:\mpc-test\mouse\pw-long.mkv' "$dr\folder\$n.mkv" }
+            [IO.File]::WriteAllText("$dr\dropped.srt", "1`r`n00:00:00,500 --> 00:00:59,000`r`nDropped subtitle`r`n`r`n")
         }
     }
     $version = Invoke-Command -Session $session { (Get-Item 'C:\mpc-test\mouse\player\mpc-hc64.exe').VersionInfo.ProductVersion }
@@ -1937,6 +1947,163 @@ try {
             }
             Complete-Case 'info-bar-chapter-after-autohide' $p
         }
+    }
+
+    # 13. Files dragged onto the player with a real OLE drag (ledger S9). CDropTarget::OnDrop hands the list
+    #     to CMainFrame::OnDropFiles over the video and to CPlayerPlaylistBar::OnDropFiles over the docked
+    #     playlist; Run-DropCase.guest.ps1's header says what each path does. One launch per job.
+    function Invoke-DropJob {
+        param([string] $Name, [hashtable] $Job)
+        $guestOut = "C:\mpc-test\mouse\out\$Name"
+        $j = @{
+            Case = $Name; Exe = 'C:\mpc-test\mouse\player\mpc-hc64.exe'; OutDir = $guestOut; Open = @(); Modal = $false; WaitMs = 5000
+            Ids = @{ PlaylistList = $idPlaylistList; ViewPlaylist = $idViewPlaylist; PlayerStatus = $idPlayerStatus; PlayerTime = $idPlayerTime; Options = $idOptions }
+        }
+        foreach ($k in $Job.Keys) { $j[$k] = $Job[$k] }
+        if ($AimOff) { $j.Drops = @($j.Drops | ForEach-Object { $c = $_.Clone(); $c.Target = 'off'; $c }) }
+        $jobJson = $j | ConvertTo-Json -Depth 6
+        $json = Invoke-Command -Session $session -ArgumentList $jobJson, $guestOut, (PwIni), $consoleUser {
+            param($job, $out, $iniText, $user)
+            $ErrorActionPreference = 'Continue'
+            Get-Process mpc-hc64, combocase -ErrorAction SilentlyContinue | Stop-Process -Force
+            if (Test-Path $out) { Remove-Item $out -Recurse -Force }
+            New-Item -ItemType Directory $out | Out-Null
+            & icacls $out /grant 'Users:(OI)(CI)M' | Out-Null
+            Get-ChildItem 'C:\mpc-test\mouse\player' -Filter '*.ini' | ForEach-Object { [IO.File]::Delete($_.FullName) }
+            Remove-Item 'C:\mpc-test\mouse\player\default.mpcpl' -Force -ErrorAction SilentlyContinue
+            [IO.File]::WriteAllText('C:\mpc-test\mouse\player\mpc-hc64.ini', $iniText, [Text.Encoding]::Unicode)
+            [IO.File]::WriteAllText('C:\mpc-test\mouse\job.json', $job)
+            $taskArgs = '-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File C:\mpc-test\mouse\Run-DropCase.guest.ps1 -Job C:\mpc-test\mouse\job.json'
+            $action = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument $taskArgs
+            $principal = New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive
+            Register-ScheduledTask -TaskName 'MpcMouseCase' -Action $action -Principal $principal -Force | Out-Null
+            Start-ScheduledTask -TaskName 'MpcMouseCase'
+            $deadline = (Get-Date).AddSeconds(150)
+            while (-not (Test-Path "$out\result.json") -and (Get-Date) -lt $deadline) { Start-Sleep -Seconds 2 }
+            Start-Sleep -Seconds 1
+            Unregister-ScheduledTask -TaskName 'MpcMouseCase' -Confirm:$false
+            Get-Process mpc-hc64 -ErrorAction SilentlyContinue | Stop-Process -Force
+            if (Test-Path "$out\result.json") { Get-Content "$out\result.json" -Raw } else { $null }
+        }
+        if (-not $json) { return [pscustomobject]@{ Run = [pscustomobject]@{ error = 'the job produced no result on the guest' }; Dir = $null } }
+        $local = Join-Path $OutDir $Name
+        if (Test-Path $local) { Get-ChildItem $local -File | ForEach-Object { [IO.File]::Delete($_.FullName) } }
+        New-Item -ItemType Directory -Force $local | Out-Null
+        Copy-Item -FromSession $session "$guestOut\*" -Destination $local -Force
+        [pscustomobject]@{ Run = ($json | ConvertFrom-Json); Dir = $local }
+    }
+
+    # The drag itself has to have happened before anything the player did or did not do means something:
+    # ole32 ran the source's QueryContinueDrag, and DoDragDrop returned.
+    function Test-DragRan {
+        param($Drop)
+        $g = $Drop.drag
+        if ($g.error) { return "drop $($Drop.n): $($g.error)" }
+        if (-not $g.mouseDown) { return "drop $($Drop.n): the button never went down on the drag source" }
+        if (-not $g.finished -or $g.queryContinue -eq 0) { return "drop $($Drop.n): ole32 never ran the drag (QueryContinueDrag $($g.queryContinue) times, finished $($g.finished))" }
+        # DoDragDrop returns what the target's Drop answered; MFC answers DROPEFFECT_NONE unless CDropTarget::OnDrop
+        # took the files. So a nonzero effect is the player saying it had them.
+        if ($g.effect -le 0) { return "drop $($Drop.n): the player did not take the drop (effect $($g.effect), under '$($g.under)')" }
+    }
+    # Seconds into the file, from the time label's "m:ss / m:ss"; -1 when it does not read as a time.
+    function Get-PlaySeconds {
+        param([string] $Text)
+        if ($Text -notmatch '^\s*(?:(\d+):)?(\d+):(\d+)') { return -1 }
+        3600 * [int]('0' + $Matches[1]) + 60 * [int]$Matches[2] + [int]$Matches[3]
+    }
+    # The file opened before the drop is still open and still playing at the end of the watch.
+    function Test-KeepsPlaying {
+        param($Drop, [string] $Name)
+        $p = @()
+        $off = @($Drop.samples | Where-Object { $_.title -notlike "*$Name*" })
+        if ($off) { $p += "the title left $Name during the watch ('$($off[0].title)')" }
+        $s0 = Get-PlaySeconds $Drop.samples[0].time; $s1 = Get-PlaySeconds $Drop.after.time
+        if ($s0 -lt 0 -or $s1 -lt 0) { $p += "the time label did not read as a time ('$($Drop.samples[0].time)', '$($Drop.after.time)')" }
+        elseif ($s1 - $s0 -lt 2) { $p += "playback stopped moving after the drop: the time went from $s0 s to $s1 s over the watch, status '$($Drop.after.status)'" }
+        $p
+    }
+    # The playlist's rows match the names given, in order.
+    function Test-Rows {
+        param($Snapshot, [string[]] $Names, [string] $When)
+        $items = @($Snapshot.items)
+        if ($items.Count -ne $Names.Count) { return "$When the playlist has $($items.Count) rows ($($items -join ', ')), expected $($Names.Count) ($($Names -join ', '))" }
+        for ($i = 0; $i -lt $Names.Count; $i++) {
+            if ($items[$i] -notlike "*$($Names[$i])*") { return "$When row $i is '$($items[$i])', expected $($Names[$i])" }
+        }
+    }
+
+    $dm = 'C:\mpc-test\mouse\media\drop'
+    $dropCases = [ordered]@{
+        'drop-one-file-opens'        = @(@{ Drops = @(@{ Files = @("$dm\one.mkv"); Target = 'video' }) })
+        'drop-several-files-queued'  = @(@{ Drops = @(@{ Files = @("$dm\one.mkv", "$dm\two.mkv", "$dm\three.mkv"); Target = 'video' }) })
+        'drop-ctrl-appends'          = @(@{ Open = @("$dm\one.mkv"); Drops = @(@{ Files = @("$dm\two.mkv", "$dm\three.mkv"); Target = 'video'; Ctrl = $true }) })
+        'drop-subtitle-while-playing' = @(
+            @{ Open = @("$dm\one.mkv"); Drops = @(@{ Files = @("$dm\dropped.srt"); Target = 'video' }) },
+            @{ Drops = @(@{ Files = @("$dm\dropped.srt"); Target = 'video' }) })
+        'drop-folder-expands'        = @(@{ Drops = @(@{ Files = @("$dm\folder"); Target = 'video' }) })
+        'drop-on-playlist-appends'   = @(@{ Open = @("$dm\one.mkv"); Drops = @(@{ Files = @("$dm\two.mkv", "$dm\three.mkv"); Target = 'playlist' }) })
+        'drop-on-playlist-while-disabled' = @(@{ Open = @("$dm\one.mkv"); Modal = $true; Drops = @(@{ Files = @("$dm\two.mkv", "$dm\three.mkv"); Target = 'playlist' }) })
+    }
+    if (-not (Wanted @($dropCases.Keys))) {
+    } elseif ($havePwMedia -and $haveLav) {
+        foreach ($name in @($dropCases.Keys)) {
+            if (-not (Wanted $name)) { $skipped++; continue }
+            $runs = @(); $k = 0
+            foreach ($job in $dropCases[$name]) { $k++; $runs += Invoke-DropJob -Name $(if ($k -gt 1) { "$name-$k" } else { $name }) -Job $job }
+            $p = @()
+            foreach ($c in $runs) {
+                if ($c.Run.error) { $p += "guest: $($c.Run.error)" }
+                foreach ($d in @($c.Run.drops)) { $p += Test-DragRan $d }
+            }
+            if ($p.Count -eq 0) {
+                $r = $runs[0].Run; $d = @($r.drops)[0]
+                Note Gray "      $name`: dropped under '$($d.drag.under)' (effect $($d.drag.effect)); rows $(@($d.after.items) -join ', '); title '$($d.after.title)'; status '$($d.after.status)'"
+                switch ($name) {
+                    'drop-one-file-opens' {
+                        $p += Test-Rows $d.after @('one') 'after the drop'
+                        if ($d.after.title -notlike '*one*') { $p += "the dropped file did not open: title '$($d.after.title)'" }
+                    }
+                    'drop-several-files-queued' {
+                        $p += Test-Rows $d.after @('one', 'two', 'three') 'after the drop'
+                        if ($d.after.title -notlike '*one*') { $p += "the first dropped file is not the one playing: title '$($d.after.title)'" }
+                    }
+                    'drop-ctrl-appends' {
+                        $p += Test-Rows $r.before @('one') 'before the drop'
+                        $p += Test-Rows $d.after @('one', 'two', 'three') 'after the drop'
+                        $p += Test-KeepsPlaying $d 'one'
+                    }
+                    'drop-subtitle-while-playing' {
+                        $p += Test-Rows $d.after @('one') 'after the drop'
+                        $p += Test-KeepsPlaying $d 'one'
+                        if (-not @($d.samples | Where-Object { $_.status -like '*dropped.srt*' })) { $p += "the subtitle was not reported loaded (status seen: $((@($d.samples.status) | Select-Object -Unique) -join ' / '))" }
+                        # The same subtitle on a player with nothing open: the player takes the drop (Test-DragRan)
+                        # and nothing opens. Its "Failed to load subtitle file" is not checked: OnUpdatePlayerStatus
+                        # shows a temporary message only while a file is loaded, so on an idle player it never shows.
+                        $i = @($runs[1].Run.drops)[0]
+                        if ($i) {
+                            if ([int]$i.after.count -ne 0) { $p += "on an idle player the subtitle drop left $($i.after.count) playlist rows" }
+                            if (@($i.samples | Where-Object { $_.title -like '*dropped*' -or $_.time })) { $p += 'on an idle player the subtitle drop opened something' }
+                        } else { $p += 'the idle player run recorded no drop' }
+                    }
+                    'drop-folder-expands' {
+                        $p += Test-Rows $d.after @('seven', 'six') 'after the drop'
+                        if ($d.after.title -notlike '*seven*') { $p += "the folder's first file did not open: title '$($d.after.title)'" }
+                    }
+                    { $_ -like 'drop-on-playlist-*' } {
+                        if ($name -like '*-while-disabled') {
+                            if (-not $r.modal -or $r.modal.mainEnabled -or $r.before.enabled) { $p += 'the main frame was not disabled when the drop came, so nothing was tested' }
+                        } elseif ($d.drag.under -ne 'SysListView32') { $p += "the drop landed on '$($d.drag.under)', not the playlist" }
+                        $p += Test-Rows $r.before @('one') 'before the drop'
+                        $p += Test-Rows $d.after @('one', 'two', 'three') 'after the drop'
+                        $p += Test-KeepsPlaying $d 'one'
+                    }
+                }
+            }
+            Complete-Case $name $p
+        }
+    } else {
+        $skipped += $dropCases.Count
+        Note Yellow 'drop cases not run: they need the pw clips and LAV Filters beside the player'
     }
 }
 finally {

@@ -82,6 +82,13 @@ a window, and `GetCursorPos` fails inside the process under test.
 | `recent-menu-lists-history` | the same profile with history on and `bravo.mkv` open: Alt, Down opens File, its `F` mnemonic opens Recent Files (counting Down presses overshoots, because opening File from the bar already selects its first item) | an item naming `bravo.mkv`, and a clean exit |
 | `edit-context-menu-no-leak` | 30 real right-clicks on the filter box of Options > Player > Keys in the modern theme, each menu closed with Escape, after five uncounted ones | every right-click opened a menu and every Escape closed it, and the player's USER objects (`GetGuiResources`) grew by fewer than 15; the unfixed build grows by 3 per right-click |
 | `info-bar-chapter-after-autohide` | windowed auto-hide with the information bar on, `chapters.mkv` (marks at 5 and 10 s) played with the pointer on the video until 6 s, paused, then the pointer moved to the bottom of the window | the bar comes back naming the paused position's chapter, `two (2/3)`; the unfixed build still shows `one (1/3)` from the open (#4385) |
+| `drop-one-file-opens` | one clip dragged onto the video of an idle player (a real OLE drag, see below) | the player takes the drop, the playlist holds it alone and it opens |
+| `drop-several-files-queued` | three clips dragged onto the video of an idle player | the playlist holds all three in the order dragged, and the first plays |
+| `drop-ctrl-appends` | two clips dragged onto the video with Ctrl held while a third plays | the playlist grows by the two after the playing one, and the playing file keeps playing (develop pauses it: `OnDropFiles` pauses a running graph before it looks at the append flag) |
+| `drop-subtitle-while-playing` | an `.srt` dragged onto a playing clip, then onto a player with nothing open | it loads as a subtitle (the status bar names it) with the playlist and playback unchanged; on the idle player the drop is taken and nothing opens |
+| `drop-folder-expands` | a folder of two clips dragged onto the video | both are queued (`PathUtils::ParseDirs`) and the first plays |
+| `drop-on-playlist-appends` | two clips dragged onto the docked playlist while a third plays | the playlist's own drop target appends them and playback does not change |
+| `drop-on-playlist-while-disabled` | the same with Options open, so the frame is disabled and ole32 gives the drop to the frame | the frame hands it on to the playlist, which appends (#4265) |
 | `high-contrast-lists-<variant>` | a contrast theme on, the theme off (`themeoff-*`) or on in each style and mode, three clips in the playlist, clips in the Edit List editor and entries in Organize Favorites; `live-*` switch contrast on and off under the running player; `control-off` is the same with contrast off | under contrast every list is dark with its text showing, whatever the theme settings say, and the list below the rows matches; the user's own theme comes back when contrast goes off (#4375) |
 
 The fullscreen frame cases need ffmpeg on the host's PATH: it is copied to the
@@ -140,6 +147,27 @@ painting but in an `Invalidate()` the two share.
 
 If `control-harness-detects-echo` fails, a pass on the player cases means
 nothing: the harness could not see the defect on that target at all.
+
+## Dragging files
+
+The drop cases run in `Run-DropCase.guest.ps1`, one launch per job, and drag with `Invoke-FileDrag` from
+`MouseInput.guest.ps1`. The player's drop targets are `COleDropTarget`s, which a posted `WM_DROPFILES` never
+reaches, so the drag is a real `DoDragDrop`. ole32 runs its drag loop on the calling thread and only sees the
+mouse through a window it captures with, and capture only works for the foreground thread. So the source is a
+small topmost form of the script's own on an STA thread: it is made foreground, the real left button goes down
+on it, `DoDragDrop` starts there with a `CF_HDROP` data object, and a background thread glides the pointer to
+the target, hovers, and lets go. Pressing the button over the target instead activates the target and no drag
+starts. Ctrl is pressed before the button and released after the drop, because the source's
+`QueryContinueDrag` and the target's key state both read the live state.
+
+Each drop records the source's own callbacks and the effect `DoDragDrop` returned. A drop counts only when
+ole32 ran the loop (`QueryContinueDrag` was called) and the player answered with an effect, which MFC only
+does when `CDropTarget::OnDrop` took the files. `-AimOff` sends every drop back onto the source window instead,
+which accepts nothing, and every drop case must then fail. The rows are read with `[MouseRig]::ListItems()`,
+`LVM_GETITEMTEXTW` through memory in the player, which also works on the playlist's owner-data list.
+
+The idle subtitle drop is not judged by its "Failed to load subtitle file": `OnUpdatePlayerStatus` shows a
+temporary message only while a file is loaded, so on an idle player it never reaches the screen.
 
 ## How the face is judged
 
@@ -212,7 +240,8 @@ window to work in; `Move-PointerGlide`, `[MouseRig]::Click()`,
 `[MouseRig]::ClickThenMove()`, `ButtonDown()`/`ButtonUp()`, `Wheel()`,
 `KeyPress()`, `KeyPressWith()` (a key with Shift, Ctrl or Alt held) and `KeyText()` are the input; `[MouseRig]::ListItemRect()` aims at a list view
 row of another process (`LVM_GETITEMRECT` through memory allocated in it, in
-screen coordinates); `Save-ScreenRegion` and `Save-WindowShot` (a window's part
+screen coordinates) and `[MouseRig]::ListItems()` reads its rows; `Invoke-FileDrag` drags files onto a point
+(see "Dragging files"); `Save-ScreenRegion` and `Save-WindowShot` (a window's part
 of the screen, or the whole screen when the window is mostly off it) are the
 evidence. Keep the asserting on the host and the guest script to recording.
 
