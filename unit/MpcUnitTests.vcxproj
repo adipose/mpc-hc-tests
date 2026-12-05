@@ -87,6 +87,7 @@
     <ClCompile Include="test_LibassUtf8Names.cpp" />
     <ClCompile Include="test_LibassText.cpp" />
     <ClCompile Include="test_BitmapSubs.cpp" />
+    <ClCompile Include="test_CastStall.cpp" />
     <ClCompile Include="test_DSUtilText.cpp" />
     <ClCompile Include="test_DualSubPicProvider.cpp" />
     <ClCompile Include="test_Rasterizer.cpp" />
