@@ -39,9 +39,8 @@ What the tests assert, keyed to the PR's actual surfaces:
   session mid-cast, malformed frames — driving the sender's error handling,
   declared-expectation style like the dvb suite's fault injection.
 
-Out of scope here: the PR's DLNA/UPnP-AV half, which would want an
-SSDP/SOAP mock of its own (a natural sibling suite or an extension of this
-one).
+Out of scope here: the PR's DLNA/UPnP-AV half. That is the `dlna` suite,
+against its own SSDP/SOAP mock in `..\..\dlna-mock`.
 
 Run the mock from the submodule (`python ..\..\cast-mock\mock_cast.py`; see
 its README for the switches).
