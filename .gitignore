@@ -6,3 +6,5 @@ suites/playback/media/
 suites/osd/media/
 suites/mouse/combocase/bin/
 suites/mouse/media/
+suites/dlna/media/
+dlna-mock/__pycache__/
