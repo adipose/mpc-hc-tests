@@ -2076,13 +2076,14 @@ try {
                         $p += Test-Rows $d.after @('one') 'after the drop'
                         $p += Test-KeepsPlaying $d 'one'
                         if (-not @($d.samples | Where-Object { $_.status -like '*dropped.srt*' })) { $p += "the subtitle was not reported loaded (status seen: $((@($d.samples.status) | Select-Object -Unique) -join ' / '))" }
-                        # The same subtitle on a player with nothing open: the player takes the drop (Test-DragRan)
-                        # and nothing opens. Its "Failed to load subtitle file" is not checked: OnUpdatePlayerStatus
-                        # shows a temporary message only while a file is loaded, so on an idle player it never shows.
+                        # The same subtitle on a player with nothing open: the player takes the drop (Test-DragRan),
+                        # nothing opens, and the status bar says the subtitle could not be loaded. Before patch890
+                        # OnUpdatePlayerStatus wrote the idle text over that message at once, so it never showed.
                         $i = @($runs[1].Run.drops)[0]
                         if ($i) {
                             if ([int]$i.after.count -ne 0) { $p += "on an idle player the subtitle drop left $($i.after.count) playlist rows" }
                             if (@($i.samples | Where-Object { $_.title -like '*dropped*' -or $_.time })) { $p += 'on an idle player the subtitle drop opened something' }
+                            if (-not @($i.samples | Where-Object { $_.status -like '*Failed to load subtitle file*' })) { $p += "on an idle player the subtitle drop did not report the failure (status seen: '$((@($i.samples.status) | Select-Object -Unique) -join "' / '")')" }
                         } else { $p += 'the idle player run recorded no drop' }
                     }
                     'drop-folder-expands' {
