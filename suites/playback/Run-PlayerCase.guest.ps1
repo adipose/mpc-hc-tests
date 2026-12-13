@@ -93,6 +93,8 @@ param(
                                          # <sec>:smtc:0 records every media session Windows' media
                                          # overlay holds, as "sessions", a list of {app, title,
                                          # artist, album}.
+                                         # <sec>:slider:<ctrl> records a dialog trackbar's TBM_GETPOS as
+                                         # "pos".
                                          # Decimal. Recorded under "controls".
     [int] $PluggedScale = 0              # non-zero: before the player starts, set the display scale of the one
                                          # monitor that is not the primary (the plugged virtual one) to this
@@ -743,6 +745,9 @@ function Invoke-ControlStep {
             $record.aboveBg = '{0},{1},{2}' -f $c.R, $c.G, $c.B
             $gfx.Dispose(); $row.Dispose()
         }
+    } elseif ($Step.op -eq 'slider') {
+        # <sec>:slider:<ctrl>: a trackbar's position, TBM_GETPOS (WM_USER), plain integers and safe cross-process.
+        $record.pos = [MpcTest.User32]::SendMessageW($ctrl, 0x0400, [IntPtr]::Zero, [IntPtr]::Zero).ToInt32()
     } elseif ($Step.op -eq 'grip') {
         # The dialog's size grip: ResizableLib creates it as a ScrollBar with SBS_SIZEGRIP (0x10) and id 0, so
         # it is found by class and style under the dialog that holds <ctrl>. Its screen rect, and the screen

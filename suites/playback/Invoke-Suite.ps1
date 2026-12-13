@@ -2213,6 +2213,29 @@ try {
         Complete-Case 'status-pane-reaches-time-pane' $problems
     }
 
+    # The Color controls dialog follows the color commands: #4515. CMainFrame::OnPlayColor changed the settings
+    #    and the renderer, but only the dialog's own Reset button refreshed its sliders, so Reset color settings
+    #    (992) and Increase brightness (984) left an open dialog showing the old values. The profile starts at
+    #    brightness 20, the dialog is opened (33464) and its brightness slider (IDC_SLI_BRIGHTNESS 11025) is read
+    #    after each command: 20, then 21, then the default, 0. Unfixed cd94df90a2 (2.8.5.83) on win10-parity-2 reads 20 all three times.
+    if (Test-CaseSelected 'color-dialog-follows-color-commands') {
+        $c = Invoke-PlayerCase -Name 'color-dialog-follows-color-commands' -Clip 'long.mkv' -Switches '/play' `
+            -Settings @{ VideoBrightness = 20 } -PostCommands '3:33464,5:984,7:992' `
+            -ControlAt '4.5:slider:11025,6.5:slider:11025,8.5:slider:11025' -CloseAtSec 10
+        $problems = @(Get-ProcessProblem $c.Run)
+        $reads = @(@($c.Run.controls) | Where-Object { $_.op -eq 'slider' })
+        if ($reads.Count -ne 3 -or @($reads | Where-Object { -not $_.found }).Count) {
+            $problems += 'the Color controls brightness slider was not found at every read'
+        } else {
+            $pos = @($reads | ForEach-Object { $_.pos })
+            Note Gray "      brightness slider: $($pos -join ', ')"
+            if ($pos[0] -ne 20) { $problems += "the dialog opened at $($pos[0]), not the profile's 20: nothing after it can be judged" }
+            elseif ($pos[1] -ne 21) { $problems += "after Increase brightness the slider reads $($pos[1]), expected 21" }
+            if ($pos[2] -ne 0) { $problems += "after Reset color settings the slider reads $($pos[2]), expected 0" }
+        }
+        Complete-Case 'color-dialog-follows-color-commands' $problems
+    }
+
     # The first paint after a stop, on EVR-CP: #4257. Pause and Play from stopped place the video rect
     # (MoveVideoWindow(false, true)) while the presenter is still stopped, and that paint rendered whatever
     # its video surface held: the last frame before the stop. bluered.mkv is blue for its first second and
