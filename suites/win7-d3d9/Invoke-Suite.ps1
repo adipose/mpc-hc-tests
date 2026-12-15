@@ -14,6 +14,11 @@
     beside a copy of the exe, play a clip with EVR-CP or MPC Video Renderer in D3D9 mode, pause and close it
     (the themed menus are destroyed on that close).
 
+    Two variations. The -dwm cases run beside w7host --dwm, a stand-in for Windows 7's DWM, so presents take
+    the composited path a desktop with Aero on takes. The -dxva cases decode H.264 in the driver through
+    DXVA2: w7host --decode creates a decoder, and the player plays a 720p H.264 clip with LAV Video on DXVA2
+    native, so decode surfaces made by the driver go to the renderer.
+
     The guard puts the runtime's and the driver's heap blocks on their own pages and decommits them on free,
     so a write through a stale pointer faults where it happens; in the player cases it also covers the exe,
     MPCVR, EVR and DXVA2. Its self-test (one write after free, one past the end) must fault in every run, or
@@ -32,7 +37,7 @@
         builds it.
       - For the nvidia301 cases, nvd3dumx.dll 301.42: $env:MPC_TEST_NVUMD, <root>\drivers\nvd3dumx.dll or
         C:\dev\mpc-hc-issue4257\drivers\nvidia-301.42\nvd3dumx.dll. Skipped without it.
-      - For the player cases, a built player and ffmpeg (for the clip). The MPCVR cases need
+      - For the player cases, a built player and ffmpeg (for the clips; the -dxva ones need libx264). The MPCVR cases need
         MpcVideoRenderer64.ax: $env:MPC_TEST_MPCVR (folder or file), an MPCVR folder beside the player, or
         C:\dev\mpc-hc-issue4257\w7rt-run\player\MPCVR.
 
@@ -65,15 +70,21 @@ $repoRoot  = Split-Path $testsRoot -Parent
 
 $allCases = 'host-null', 'host-nvidia301',
             'player-evrcp-null', 'player-mpcvr-null', 'player-evrcp-nvidia301', 'player-mpcvr-nvidia301',
-            'host-null-dwm', 'player-evrcp-null-dwm', 'player-mpcvr-null-dwm'
+            'host-null-dwm', 'player-evrcp-null-dwm', 'player-mpcvr-null-dwm',
+            'host-nvidia301-dxva', 'player-evrcp-nvidia301-dxva', 'player-mpcvr-nvidia301-dxva'
 # Composited (-dwm) cases on NVIDIA's driver are left out: its Blt into a shared surface fails on the fake kernel
-# (the emulator's src\win7rt\README.md, "A composited desktop").
+# (the emulator's src\win7rt\README.md, "A composited desktop"). DXVA2 decoding (-dxva) is NVIDIA only: the null
+# driver offers no decoder.
 
 # What NVIDIA's driver has to be told about a GT 240 that is not there: fields of its private adapter record and
 # the reply to the escape that lists the GPU's engines. src\win7rt\README.md, "A real vendor driver", says what
 # each one is.
 $nvPriv = '54=40,74=2000,78=2000,84=800,4b4=1002,ee4=s:\REGISTRY\MACHINE\SYSTEM\CurrentControlSet\Control\Video\{4257w7rt-0000-0000-0000-000000000000}\0000'
 $nvEsc  = '30=1,34=d,70=2'
+# For DXVA2 decoding, also the video engine's codec classes in the record (+0x50) and the three video engines,
+# types 7, 8 and 9, in the engine list. The README's "DXVA2 decoding" section says how these were found.
+$nvPrivDxva = '50=44100,' + $nvPriv
+$nvEscDxva  = '30=1,34=d,38=7,3c=8,40=9,70=5'
 
 # --- where things are --------------------------------------------------------
 
@@ -202,6 +213,11 @@ function Read-W7Log([string] $Path) {
         DwmSurfaces   = @($lines -match 'kmt: OpenResource 7f[0-9a-f]+ -> ').Count
         DwmUpdates    = @($lines -match 'kmt: dwmapi #101 #').Count
         DriverFails   = @($lines -match 'kmt: driver \w+ -> [89a-f][0-9a-f]{7} \(').Count
+        Decoders      = @($lines -match 'kmt: driver CreateDecodeDevice .* -> 00000000').Count
+        DecoderFails  = @($lines -match 'kmt: driver CreateDecodeDevice .* -> (?!00000000)').Count
+        DecodeFrames  = ($lines | ForEach-Object {
+                            if ($_ -match 'DecodeBeginFrame #(\d+)|DestroyDecodeDevice, (\d+) frames') { [int]("$($Matches[1])$($Matches[2])") }
+                        } | Measure-Object -Maximum).Maximum
         AppPresents   = $appPresents
         BadPresents   = $badPresents.Count + $notOk
         Blocks        = $blocks
@@ -211,8 +227,16 @@ function Read-W7Log([string] $Path) {
 # Turns a read log into a verdict. $NeedApp: the run went through the proxy, so the application's own present
 # results are in the log as well as the driver's. $Dwm: composited, so a frame reaches the driver as a Blt into the
 # stand-in DWM's surface rather than as a Present, and the surface must have been opened.
-function Judge([string] $C, [string] $Log, $ExitCode, [bool] $NeedApp, [string] $Extra = '', [bool] $Dwm = $false) {
+function Judge([string] $C, [string] $Log, $ExitCode, [bool] $NeedApp, [string] $Extra = '', [bool] $Dwm = $false,
+               [bool] $Dxva = $false) {
     $r = Read-W7Log $Log
+    if ($Dxva) {
+        # $Dxva: the driver must have made an H.264 decoder, and with the player, decoded frames on it.
+        if ($r.Decoders -lt 1) { Fail $C "the driver made no decoder ($($r.DecoderFails) CreateDecodeDevice failed); see $Log"; return }
+        if ($NeedApp -and $r.DecodeFrames -lt 1) { Fail $C "a decoder was made but no frame was decoded on it; see $Log"; return }
+        if ($r.DriverFails -gt 0) { Fail $C "$($r.DriverFails) driver calls failed (logged as 'kmt: driver ... ->'); see $Log"; return }
+        $Extra = ", DXVA2: $($r.Decoders) decoders, $([int]$r.DecodeFrames) frames decoded by the driver$Extra"
+    }
     if ($Dwm) {
         if ($r.DwmSurfaces -lt 1) { Fail $C "the stand-in DWM's surface was never opened; see $Log"; return }
         if ($r.DriverFails -gt 0) { Fail $C "$($r.DriverFails) driver calls failed (logged as 'kmt: driver ... ->'); see $Log"; return }
@@ -272,12 +296,16 @@ function Stop-StandInDwm($Dwm) { if ($Dwm -and -not $Dwm.Process.HasExited) { St
 foreach ($c in @($Case | Where-Object { $_ -like 'host-*' })) {
     $nv = $c -like 'host-nvidia301*'
     $composited = $c -like '*-dwm'
+    $dxva = $c -like '*-dxva'
     if ($nv -and -not $nvUmd) { Skip $c 'nvd3dumx.dll 301.42 not found (set MPC_TEST_NVUMD)'; continue }
     $log = Join-Path $OutDir "$c.log"
     Remove-Item $log -ErrorAction SilentlyContinue
     $umd = if ($nv) { $nvUmd } else { $nullUmd }
     $driverVars = @{}
-    if ($nv) { $driverVars.W7RT_UMDPRIV = $nvPriv; $driverVars.W7RT_ESC_0100000F = $nvEsc }
+    if ($nv) {
+        $driverVars.W7RT_UMDPRIV = if ($dxva) { $nvPrivDxva } else { $nvPriv }
+        $driverVars.W7RT_ESC_0100000F = if ($dxva) { $nvEscDxva } else { $nvEsc }
+    }
     $dwm = $null
     if ($composited) {
         $dwm = Start-StandInDwm $c $umd $driverVars
@@ -286,12 +314,13 @@ foreach ($c in @($Case | Where-Object { $_ -like 'host-*' })) {
     $vars = $driverVars + @{ W7RT_LOG = $log }
     if ($dwm) { $vars.W7RT_DWM = $dwm.Name }
     Set-W7Env $vars
-    $p = Start-Process $hostExe -ArgumentList '--evrcp', '--guard', '--rounds', $Rounds, "`"$runtime`"", "`"$umd`"" `
-                       -WorkingDirectory $root -NoNewWindow -PassThru
+    $hostArgs = @('--evrcp', '--guard', '--rounds', $Rounds)
+    if ($dxva) { $hostArgs += '--decode' }
+    $p = Start-Process $hostExe -ArgumentList ($hostArgs + "`"$runtime`"", "`"$umd`"") -WorkingDirectory $root -NoNewWindow -PassThru
     $code = if ($p.WaitForExit(120000)) { $p.ExitCode } else { Stop-Process -Id $p.Id -Force; 'hung after 120 s' }
     Set-W7Env @{}
     Stop-StandInDwm $dwm
-    Judge $c $log $code $false '' $composited
+    Judge $c $log $code $false '' $composited $dxva
 }
 
 # --- the player --------------------------------------------------------------
@@ -334,6 +363,13 @@ if ($playerCases) {
             -t 30 -c:v mpeg4 -q:v 5 -c:a mp2 $clip
         if (-not (Test-Path $clip)) { throw 'ffmpeg did not write the clip' }
     }
+    # The -dxva cases need H.264, which the driver decodes (DXVA2 H.264 VLD); 720p, as a typical user file is.
+    $h264Clip = Join-Path $OutDir 'clip-h264.mkv'
+    if (($playerCases -like '*-dxva') -and -not (Test-Path $h264Clip)) {
+        & $ffmpeg.Source -hide_banner -loglevel error -y -f lavfi -i 'testsrc2=size=1280x720:rate=25' -f lavfi -i 'sine=frequency=440' `
+            -t 30 -c:v libx264 -profile:v high -pix_fmt yuv420p -preset veryfast -c:a aac $h264Clip
+        if (-not (Test-Path $h264Clip)) { throw 'ffmpeg did not write the H.264 clip (it needs libx264)' }
+    }
 
     Add-Type -Namespace W7Suite -Name U -MemberDefinition @'
 [DllImport("user32.dll")] public static extern bool EnumWindows(EnumProc cb, IntPtr l);
@@ -367,32 +403,41 @@ public delegate bool EnumProc(IntPtr h, IntPtr l);
     foreach ($c in $playerCases) {
         $nv = $c -like '*-nvidia301*'
         $composited = $c -like '*-dwm'
+        $dxva = $c -like '*-dxva'
         $vr = if ($c -like 'player-mpcvr-*') { 14 } else { 11 }
         if ($nv -and -not $nvUmd) { Skip $c 'nvd3dumx.dll 301.42 not found (set MPC_TEST_NVUMD)'; continue }
         if ($vr -eq 14 -and -not $mpcvr) { Skip $c 'MpcVideoRenderer64.ax not found (set MPC_TEST_MPCVR)'; continue }
 
-        # A current LastGPUCheck stops CAppSettings replacing DSVidRen with its own pick on a fresh ini.
+        # A current LastGPUCheck stops CAppSettings replacing DSVidRen with its own pick on a fresh ini. The -dxva
+        # cases set the internal LAV Video to DXVA2 native (HWAccel 4), decoding into the renderer's D3D9 device.
         $hours = [int]([DateTime]::UtcNow - [DateTime]'1970-01-01').TotalHours
         $ini = "[Settings]`r`nUpdaterAutoCheck=0`r`nKeepHistory=0`r`nDSVidRen=$vr`r`nLastGPUCheck=$hours`r`nSettingsVersion=10`r`nLoopNum=1`r`nLoop=0`r`n"
+        if ($dxva) { $ini += "[Internal Filters\LAVVideo\HWAccel]`r`nHWAccel=4`r`nh264=1`r`n" }
         [IO.File]::WriteAllText(([IO.Path]::ChangeExtension($exe, '.ini')), $ini, [Text.Encoding]::Unicode)
+        $caseClip = if ($dxva) { $h264Clip } else { $clip }
 
         $log = Join-Path $OutDir "$c.log"
         Remove-Item $log -ErrorAction SilentlyContinue
         $driverVars = @{}
-        if ($nv) { $driverVars.W7RT_UMDPRIV = $nvPriv; $driverVars.W7RT_ESC_0100000F = $nvEsc }
+        if ($nv) {
+            $driverVars.W7RT_UMDPRIV = if ($dxva) { $nvPrivDxva } else { $nvPriv }
+            $driverVars.W7RT_ESC_0100000F = if ($dxva) { $nvEscDxva } else { $nvEsc }
+        }
         $dwm = $null
         if ($composited) {
             $dwm = Start-StandInDwm $c $(if ($nv) { $nvUmd } else { $nullUmd }) $driverVars
             if (-not $dwm) { Fail $c "the stand-in DWM did not start; see $OutDir\$c-dwm.log"; continue }
         }
-        $vars = $driverVars + @{ W7RT_LOG = $log; W7RT_GUARD = '1'; W7RT_GUARD_MODULES = 'exe;MpcVideoRenderer;evr;dxva2' }
+        $guarded = 'exe;MpcVideoRenderer;evr;dxva2'
+        if ($dxva) { $guarded += ';LAVVideo' }   # its DXVA2 decoder holds the surfaces and buffers the driver uses
+        $vars = $driverVars + @{ W7RT_LOG = $log; W7RT_GUARD = '1'; W7RT_GUARD_MODULES = $guarded }
         if ($nv) { $vars.W7RT_UMD = $nvUmd }
         if ($dwm) { $vars.W7RT_DWM = $dwm.Name }
         # MPCVR keeps UseD3D11 in HKCU, which other players on this desktop share; the proxy answers MPCVR's read
         # of it inside the process instead.
         if ($vr -eq 14) { $vars.W7RT_REG_DWORD = 'UseD3D11=0' }
         Set-W7Env $vars
-        $p = Start-Process $exe -ArgumentList '/new', '/nocrashreporter', "`"$clip`"" -PassThru
+        $p = Start-Process $exe -ArgumentList '/new', '/nocrashreporter', "`"$caseClip`"" -PassThru
         Set-W7Env @{}
 
         $frame = [IntPtr]::Zero
@@ -422,7 +467,7 @@ public delegate bool EnumProc(IntPtr h, IntPtr l);
         } else {
             # The proxy logs present #1 and every 100th, so this is a lower bound.
             $app = (Read-W7Log $log).AppPresents
-            Judge $c $log $code $true ", every application present S_OK (at least $app)" $composited
+            Judge $c $log $code $true ", every application present S_OK (at least $app)" $composited $dxva
         }
     }
 }
