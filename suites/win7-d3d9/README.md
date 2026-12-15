@@ -25,6 +25,16 @@ the emulator's null driver or a real vendor driver: NVIDIA's `nvd3dumx.dll` 301.
 | `host-nvidia301-dxva` | as `host-nvidia301`, after creating an H.264 decoder through `dxva2.dll` (`w7host --decode`) | NVIDIA 301.42 |
 | `player-evrcp-nvidia301-dxva` | as `player-evrcp-nvidia301`, on a 720p H.264 clip with LAV Video on DXVA2 native | NVIDIA 301.42 |
 | `player-mpcvr-nvidia301-dxva` | as `player-mpcvr-nvidia301`, the same way | NVIDIA 301.42 |
+| `player-evrcp-null-modechange` | as `player-evrcp-null`, with display mode changes staged at driver presents 40 and 100 | null |
+| `player-mpcvr-null-modechange` | as `player-mpcvr-null`, the same way | null |
+| `player-evrcp-nvidia301-modechange` | as `player-evrcp-nvidia301`, the same way | NVIDIA 301.42 |
+| `player-mpcvr-nvidia301-modechange` | as `player-mpcvr-nvidia301`, the same way | NVIDIA 301.42 |
+| `host-null-fullscreen` | as `host-null`, with an exclusive fullscreen device (`w7host --fullscreen`) | null |
+| `host-nvidia301-fullscreen` | as `host-nvidia301`, the same way, and the display taken away for 0.4 s at driver present 2 | NVIDIA 301.42 |
+| `player-evrcp-null-fullscreen` | as `player-evrcp-null`, started in D3D fullscreen (`/d3dfs /fullscreen`) | null |
+| `player-mpcvr-null-fullscreen` | as `player-mpcvr-null`, in fullscreen with MPCVR's exclusive mode on | null |
+| `player-evrcp-nvidia301-fullscreen` | as `player-evrcp-null-fullscreen`, and the display taken away for 2 s at driver present 60 | NVIDIA 301.42 |
+| `player-mpcvr-nvidia301-fullscreen` | as `player-mpcvr-null-fullscreen`, the same way | NVIDIA 301.42 |
 
 The `-dwm` cases start the emulator's stand-in for the Windows 7 DWM (`w7host --dwm`) as a second process. That
 covers what most Windows 7 users ran, Aero on. Each frame is then blitted into the stand-in's shared redirection
@@ -37,6 +47,27 @@ surfaces on the renderer's device and the driver decodes into them. They also fa
 decoder, when the player decodes no frame on it, or when any driver call fails. They need two more fields
 described to the driver, the video engine's codec classes and the video engines themselves, which the emulator
 README's "DXVA2 decoding" covers. The null driver offers no decoder, so these are NVIDIA only.
+
+The `-modechange` cases change the display mode under a windowed device, the way the runtime would see a user
+changing resolution (`W7RT_MODECHANGE`). An Ex device's `PresentEx` then answers `S_PRESENT_MODE_CHANGED` until
+the application resets, so those presents are allowed. The EVR-CP cases also fail when no new device is made
+after the change. EVR-CP resets once per change. MPC Video Renderer 0.11.2 in D3D9 mode never resets: every
+present after the first change answers `S_PRESENT_MODE_CHANGED` and it carries on. Its cases check only that
+nothing else goes wrong.
+
+The `-fullscreen` cases run in exclusive fullscreen. An exclusive window covers the monitor, so they run on a
+desktop of their own (the emulator's `w7desk`), where nobody sees it. They also fail when the runtime never takes
+the display (`D3DKMTSetVidPnSourceOwner`). On NVIDIA they take the display away for a while and give it back in
+another mode (`W7RT_OCCLUDE`), as Alt+Tab or another program going fullscreen does. `S_PRESENT_OCCLUDED` and
+`S_PRESENT_MODE_CHANGED` are allowed then, and the case fails if the kernel never answered a present occluded.
+The runtime puts the fullscreen mode back itself when the display returns, so no application reset is expected.
+The null driver never calls the kernel's `Present`, so with it these cases check exclusive mode alone. The
+emulator README's "Losing the device" has the detail.
+
+NVIDIA's driver needs one more field in its adapter record for exclusive fullscreen, the engine class mask at
++0x4c. Without it the device has no 2D engine object, which a fullscreen `Blt` uses anyway, and the player crashes
+writing through null in the driver on its first frames. That was the emulator's incomplete GT 240, not a fault in
+the driver. The field is set for every NVIDIA case now.
 
 The guard puts the runtime's and the driver's blocks on their own pages and decommits them on free, so a
 write through a stale pointer faults where it happens. In the player cases it also covers the exe, MPCVR,
@@ -109,6 +140,21 @@ DXVA2 decoding, emulator f2cdf8d:
 Each player case shows three decoders because two are created and destroyed before any frame is decoded, and
 the third is kept.
 
+Display loss, with the engine class mask set for every NVIDIA case (all the cases above passed again with it):
+
+| Case | Driver presents | Driver draws | Guarded blocks | What the application saw | Result |
+|---|---|---|---|---|---|
+| `player-evrcp-null-modechange` | 369 | 368 | 39726 | 2 `S_PRESENT_MODE_CHANGED`, 2 new devices | pass |
+| `player-mpcvr-null-modechange` | 368 | 734 | 31935 | 329 `S_PRESENT_MODE_CHANGED`, no new device | pass |
+| `player-evrcp-nvidia301-modechange` | 145 | 144 | 46462 | 2 `S_PRESENT_MODE_CHANGED`, 2 new devices | pass |
+| `player-mpcvr-nvidia301-modechange` | 116 | 0 | 34855 | 77 `S_PRESENT_MODE_CHANGED`, no new device | pass |
+| `host-null-fullscreen` | 4 | 4 | 356 | exclusive, all S_OK | pass |
+| `host-nvidia301-fullscreen` | 4 | 4 | 1664 | exclusive, all S_OK | pass |
+| `player-evrcp-null-fullscreen` | 372 | 444 | 37262 | exclusive, all S_OK | pass |
+| `player-mpcvr-null-fullscreen` | 379 | 1134 | 29213 | exclusive, all S_OK | pass |
+| `player-evrcp-nvidia301-fullscreen` | 178 | 220 | 42378 | 26 `S_PRESENT_OCCLUDED`, then S_OK | pass |
+| `player-mpcvr-nvidia301-fullscreen` | 251 | 4 | 34035 | all S_OK, though the kernel answered its flips occluded | pass |
+
 MPCVR draws nothing through NVIDIA's draw entry points, with or without DXVA2. The NVIDIA runs also present fewer
 frames than the null driver. Neither has been looked into, and neither is asserted.
 
@@ -119,6 +165,8 @@ frames than the null driver. Neither has been looked into, and neither is assert
 3. Escapes other than the engine list. These are answered with plain success.
 4. Blocks the driver's CRT allocated while it loaded. Those stay on the process heap.
 5. The AMD legacy driver. That driver is in the `gpu-heap` suite, on the modern runtime.
-6. Exclusive fullscreen, and a lost device followed by `Reset`. Every case here is windowed.
+6. A fullscreen loss the runtime cannot recover from itself (its `D3D9SetDisplayModeLH` failing), which is when
+   an application would see `S_PRESENT_MODE_CHANGED` in fullscreen and reset. A window can never be the
+   foreground window on the `-fullscreen` cases' own desktop.
 7. What the decoder writes. The surfaces are made and handed round, but the decode is never executed, so they
    hold nothing.
