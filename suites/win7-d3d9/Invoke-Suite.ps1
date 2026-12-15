@@ -64,7 +64,10 @@ $testsRoot = (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path
 $repoRoot  = Split-Path $testsRoot -Parent
 
 $allCases = 'host-null', 'host-nvidia301',
-            'player-evrcp-null', 'player-mpcvr-null', 'player-evrcp-nvidia301', 'player-mpcvr-nvidia301'
+            'player-evrcp-null', 'player-mpcvr-null', 'player-evrcp-nvidia301', 'player-mpcvr-nvidia301',
+            'host-null-dwm', 'player-evrcp-null-dwm', 'player-mpcvr-null-dwm'
+# Composited (-dwm) cases on NVIDIA's driver are left out: its Blt into a shared surface fails on the fake kernel
+# (the emulator's src\win7rt\README.md, "A composited desktop").
 
 # What NVIDIA's driver has to be told about a GT 240 that is not there: fields of its private adapter record and
 # the reply to the escape that lists the GPU's engines. src\win7rt\README.md, "A real vendor driver", says what
@@ -178,7 +181,7 @@ function Read-W7Log([string] $Path) {
     $freed = @($lines -match 'of a FREED block')
     $avs = @($lines -match 'EXCEPTION c0000005')
     $otherExc = @($lines -match 'EXCEPTION (?!c0000005|e06d7363)')
-    $totals = @($lines | ForEach-Object { if ($_ -match "a real driver's totals so far: (\d+) presents, (\d+) draws") { [pscustomobject]@{ P = [int]$Matches[1]; D = [int]$Matches[2] } } })
+    $totals = @($lines | ForEach-Object { if ($_ -match "a real driver's totals so far: (\d+) presents, (\d+) draws, (\d+) blts") { [pscustomobject]@{ P = [int]$Matches[1]; D = [int]$Matches[2]; B = [int]$Matches[3] } } })
     $appPresents = 0
     foreach ($l in $lines) { if ($l -match 'w7shim: .* #(\d+) -> ') { $appPresents = [Math]::Max($appPresents, [int]$Matches[1]) } }
     $badPresents = @($lines -match 'w7shim: .* #\d+ -> (?!00000000)[0-9a-f]{8}')
@@ -195,6 +198,10 @@ function Read-W7Log([string] $Path) {
         OtherExc      = $otherExc
         DriverPresents = if ($totals) { ($totals | Measure-Object P -Maximum).Maximum } else { 0 }
         DriverDraws   = if ($totals) { ($totals | Measure-Object D -Maximum).Maximum } else { 0 }
+        DriverBlts    = if ($totals) { ($totals | Measure-Object B -Maximum).Maximum } else { 0 }
+        DwmSurfaces   = @($lines -match 'kmt: OpenResource 7f[0-9a-f]+ -> ').Count
+        DwmUpdates    = @($lines -match 'kmt: dwmapi #101 #').Count
+        DriverFails   = @($lines -match 'kmt: driver \w+ -> [89a-f][0-9a-f]{7} \(').Count
         AppPresents   = $appPresents
         BadPresents   = $badPresents.Count + $notOk
         Blocks        = $blocks
@@ -202,9 +209,17 @@ function Read-W7Log([string] $Path) {
 }
 
 # Turns a read log into a verdict. $NeedApp: the run went through the proxy, so the application's own present
-# results are in the log as well as the driver's.
-function Judge([string] $C, [string] $Log, $ExitCode, [bool] $NeedApp, [string] $Extra = '') {
+# results are in the log as well as the driver's. $Dwm: composited, so a frame reaches the driver as a Blt into the
+# stand-in DWM's surface rather than as a Present, and the surface must have been opened.
+function Judge([string] $C, [string] $Log, $ExitCode, [bool] $NeedApp, [string] $Extra = '', [bool] $Dwm = $false) {
     $r = Read-W7Log $Log
+    if ($Dwm) {
+        if ($r.DwmSurfaces -lt 1) { Fail $C "the stand-in DWM's surface was never opened; see $Log"; return }
+        if ($r.DriverFails -gt 0) { Fail $C "$($r.DriverFails) driver calls failed (logged as 'kmt: driver ... ->'); see $Log"; return }
+        # Counted as presents from here on: each composited frame is one driver Blt.
+        $r.DriverPresents = $r.DriverBlts
+        $Extra = ", composited: $($r.DwmUpdates)+ surface updates$Extra"
+    }
     if ($r.SelfTests -lt 1 -or $r.SelfTestBad -gt 0) {
         Fail $C "the guard's self-test did not pass, so a quiet run would mean nothing; see $Log"
     } elseif ($ExitCode -ne 0) {
@@ -214,38 +229,69 @@ function Judge([string] $C, [string] $Log, $ExitCode, [bool] $NeedApp, [string] 
     } elseif ($r.ExtraAVs -gt 0 -or $r.OtherExc.Count) {
         Fail $C "$($r.ExtraAVs) access violations beyond the self-test's, $($r.OtherExc.Count) other exceptions; see $Log"
     } elseif ($r.DriverPresents -lt 1) {
-        Fail $C "no frame reached the driver's Present; see $Log"
+        Fail $C "no frame reached the driver ($(if ($Dwm) { 'Blt' } else { 'Present' })); see $Log"
     } elseif ($r.BadPresents -gt 0) {
         Fail $C "$($r.BadPresents) presents did not return S_OK; see $Log"
     } elseif ($NeedApp -and $r.AppPresents -lt 1) {
         Fail $C "the proxy saw no Present from the application; see $Log"
     } else {
-        Pass $C ("exit 0, {0} presents and {1} draws reached the driver, {2} guarded blocks, none touched after free{3}" -f $r.DriverPresents, $r.DriverDraws, $r.Blocks, $Extra)
+        $what = if ($Dwm) { 'blts' } else { 'presents' }
+        Pass $C ("exit 0, {0} {4} and {1} draws reached the driver, {2} guarded blocks, none touched after free{3}" -f $r.DriverPresents, $r.DriverDraws, $r.Blocks, $Extra, $what)
     }
 }
 
-$envNames = 'W7RT_LOG', 'W7RT_GUARD', 'W7RT_GUARD_MODULES', 'W7RT_UMD', 'W7RT_UMDPRIV', 'W7RT_ESC_0100000F', 'W7RT_REG_DWORD', 'W7RT_STACKS'
+$envNames = 'W7RT_LOG', 'W7RT_GUARD', 'W7RT_GUARD_MODULES', 'W7RT_UMD', 'W7RT_UMDPRIV', 'W7RT_ESC_0100000F', 'W7RT_REG_DWORD', 'W7RT_STACKS', 'W7RT_DWM'
 function Set-W7Env([hashtable] $Values) {
     foreach ($n in $envNames) { Remove-Item "Env:$n" -ErrorAction SilentlyContinue }
     foreach ($k in $Values.Keys) { Set-Item "Env:$k" $Values[$k] }
 }
 
+# The stand-in for the Windows 7 DWM (w7host --dwm), on the case's runtime and driver, unguarded, with its own log.
+# Returns the process and the name to put in W7RT_DWM, or $null if it did not come up in 30 s.
+function Start-StandInDwm([string] $C, [string] $Umd, [hashtable] $DriverVars) {
+    $name = "suite$PID-$(Get-Random)"
+    $log = Join-Path $OutDir "$C-dwm.log"
+    Remove-Item $log -ErrorAction SilentlyContinue
+    Set-W7Env ($DriverVars + @{ W7RT_LOG = $log })
+    $p = Start-Process $hostExe -ArgumentList '--dwm', $name, "`"$runtime`"", "`"$Umd`"" -WorkingDirectory $root -NoNewWindow -PassThru
+    Set-W7Env @{}
+    $deadline = (Get-Date).AddSeconds(30)
+    while ((Get-Date) -lt $deadline -and -not $p.HasExited) {
+        if ((Test-Path $log) -and (Select-String -Path $log -Pattern 'stand-in DWM .* serving' -Quiet)) {
+            return [pscustomobject]@{ Process = $p; Name = $name }
+        }
+        Start-Sleep -Milliseconds 300
+    }
+    if (-not $p.HasExited) { Stop-Process -Id $p.Id -Force }
+    $null
+}
+function Stop-StandInDwm($Dwm) { if ($Dwm -and -not $Dwm.Process.HasExited) { Stop-Process -Id $Dwm.Process.Id -Force } }
+
 # --- w7host ------------------------------------------------------------------
 
 foreach ($c in @($Case | Where-Object { $_ -like 'host-*' })) {
-    $nv = $c -eq 'host-nvidia301'
+    $nv = $c -like 'host-nvidia301*'
+    $composited = $c -like '*-dwm'
     if ($nv -and -not $nvUmd) { Skip $c 'nvd3dumx.dll 301.42 not found (set MPC_TEST_NVUMD)'; continue }
     $log = Join-Path $OutDir "$c.log"
     Remove-Item $log -ErrorAction SilentlyContinue
-    $vars = @{ W7RT_LOG = $log }
-    if ($nv) { $vars.W7RT_UMDPRIV = $nvPriv; $vars.W7RT_ESC_0100000F = $nvEsc }
-    Set-W7Env $vars
     $umd = if ($nv) { $nvUmd } else { $nullUmd }
+    $driverVars = @{}
+    if ($nv) { $driverVars.W7RT_UMDPRIV = $nvPriv; $driverVars.W7RT_ESC_0100000F = $nvEsc }
+    $dwm = $null
+    if ($composited) {
+        $dwm = Start-StandInDwm $c $umd $driverVars
+        if (-not $dwm) { Fail $c "the stand-in DWM did not start; see $OutDir\$c-dwm.log"; continue }
+    }
+    $vars = $driverVars + @{ W7RT_LOG = $log }
+    if ($dwm) { $vars.W7RT_DWM = $dwm.Name }
+    Set-W7Env $vars
     $p = Start-Process $hostExe -ArgumentList '--evrcp', '--guard', '--rounds', $Rounds, "`"$runtime`"", "`"$umd`"" `
                        -WorkingDirectory $root -NoNewWindow -PassThru
     $code = if ($p.WaitForExit(120000)) { $p.ExitCode } else { Stop-Process -Id $p.Id -Force; 'hung after 120 s' }
     Set-W7Env @{}
-    Judge $c $log $code $false
+    Stop-StandInDwm $dwm
+    Judge $c $log $code $false '' $composited
 }
 
 # --- the player --------------------------------------------------------------
@@ -319,7 +365,8 @@ public delegate bool EnumProc(IntPtr h, IntPtr l);
     }
 
     foreach ($c in $playerCases) {
-        $nv = $c -like '*-nvidia301'
+        $nv = $c -like '*-nvidia301*'
+        $composited = $c -like '*-dwm'
         $vr = if ($c -like 'player-mpcvr-*') { 14 } else { 11 }
         if ($nv -and -not $nvUmd) { Skip $c 'nvd3dumx.dll 301.42 not found (set MPC_TEST_NVUMD)'; continue }
         if ($vr -eq 14 -and -not $mpcvr) { Skip $c 'MpcVideoRenderer64.ax not found (set MPC_TEST_MPCVR)'; continue }
@@ -331,8 +378,16 @@ public delegate bool EnumProc(IntPtr h, IntPtr l);
 
         $log = Join-Path $OutDir "$c.log"
         Remove-Item $log -ErrorAction SilentlyContinue
-        $vars = @{ W7RT_LOG = $log; W7RT_GUARD = '1'; W7RT_GUARD_MODULES = 'exe;MpcVideoRenderer;evr;dxva2' }
-        if ($nv) { $vars.W7RT_UMD = $nvUmd; $vars.W7RT_UMDPRIV = $nvPriv; $vars.W7RT_ESC_0100000F = $nvEsc }
+        $driverVars = @{}
+        if ($nv) { $driverVars.W7RT_UMDPRIV = $nvPriv; $driverVars.W7RT_ESC_0100000F = $nvEsc }
+        $dwm = $null
+        if ($composited) {
+            $dwm = Start-StandInDwm $c $(if ($nv) { $nvUmd } else { $nullUmd }) $driverVars
+            if (-not $dwm) { Fail $c "the stand-in DWM did not start; see $OutDir\$c-dwm.log"; continue }
+        }
+        $vars = $driverVars + @{ W7RT_LOG = $log; W7RT_GUARD = '1'; W7RT_GUARD_MODULES = 'exe;MpcVideoRenderer;evr;dxva2' }
+        if ($nv) { $vars.W7RT_UMD = $nvUmd }
+        if ($dwm) { $vars.W7RT_DWM = $dwm.Name }
         # MPCVR keeps UseD3D11 in HKCU, which other players on this desktop share; the proxy answers MPCVR's read
         # of it inside the process instead.
         if ($vr -eq 14) { $vars.W7RT_REG_DWORD = 'UseD3D11=0' }
@@ -358,6 +413,7 @@ public delegate bool EnumProc(IntPtr h, IntPtr l);
             if (-not $p.HasExited) { [void][W7Suite.U]::PostMessage($frame, 0x0112, [IntPtr]0xF060, [IntPtr]::Zero) }   # SC_CLOSE
         }
         $code = if ($p.WaitForExit(60000)) { $p.ExitCode } else { Stop-Process -Id $p.Id -Force; 'hung after close' }
+        Stop-StandInDwm $dwm
 
         if ($frame -eq [IntPtr]::Zero) {
             Fail $c ("the player window never appeared (exit {0}); see {1}" -f $code, $log)
@@ -366,7 +422,7 @@ public delegate bool EnumProc(IntPtr h, IntPtr l);
         } else {
             # The proxy logs present #1 and every 100th, so this is a lower bound.
             $app = (Read-W7Log $log).AppPresents
-            Judge $c $log $code $true ", every application present S_OK (at least $app)"
+            Judge $c $log $code $true ", every application present S_OK (at least $app)" $composited
         }
     }
 }

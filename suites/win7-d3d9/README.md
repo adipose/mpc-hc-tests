@@ -19,6 +19,15 @@ the emulator's null driver or a real vendor driver: NVIDIA's `nvd3dumx.dll` 301.
 | `player-mpcvr-null` | the same with MPC Video Renderer in D3D9 mode | null |
 | `player-evrcp-nvidia301` | as `player-evrcp-null` | NVIDIA 301.42 |
 | `player-mpcvr-nvidia301` | as `player-mpcvr-null` | NVIDIA 301.42 |
+| `host-null-dwm` | as `host-null`, on a composited desktop | null |
+| `player-evrcp-null-dwm` | as `player-evrcp-null`, on a composited desktop | null |
+| `player-mpcvr-null-dwm` | as `player-mpcvr-null`, on a composited desktop | null |
+
+The `-dwm` cases start the emulator's stand-in for the Windows 7 DWM (`w7host --dwm`) as a second process. That
+covers what most Windows 7 users ran, Aero on. Each frame is then blitted into the stand-in's shared redirection
+surface and reported to it, instead of going to the driver's `Present`. Those cases also fail when the surface is
+never opened or any driver call fails. There are no NVIDIA `-dwm` cases yet. NVIDIA's driver refuses to blt into a
+shared surface on the fake kernel, which the emulator README's "A composited desktop" describes.
 
 The guard puts the runtime's and the driver's blocks on their own pages and decommits them on free, so a
 write through a stale pointer faults where it happens. In the player cases it also covers the exe, MPCVR,
@@ -71,12 +80,21 @@ The player is patch893 (PR #4521), and the emulator is e842110.
 | `player-evrcp-nvidia301` | 97 | 96 | 41198 | pass |
 | `player-mpcvr-nvidia301` | 156 | 0 | 35205 | pass |
 
+Composited, emulator 1cdc696. In these runs, presents means the driver blts into the stand-in DWM's surface:
+
+| Case | Driver blts | Driver draws | Guarded blocks | Result |
+|---|---|---|---|---|
+| `host-null-dwm` | 4 | 4 | 336 | pass |
+| `player-evrcp-null-dwm` | 727 | 361 | 36843 | pass |
+| `player-mpcvr-null-dwm` | 367 | 732 | 31831 | pass |
+
 MPCVR draws nothing through NVIDIA's draw entry points. The NVIDIA runs also present fewer frames than the
 null driver. Neither has been looked into, and neither is asserted.
 
 ## What it does not cover
 
 1. NVIDIA's kernel-mode driver, and real GPU timing. Submitted work is accepted and never executed.
-2. Escapes other than the engine list. These are answered with plain success.
-3. Blocks the driver's CRT allocated while it loaded. Those stay on the process heap.
-4. The AMD legacy driver. That driver is in the `gpu-heap` suite, on the modern runtime.
+2. NVIDIA's driver on a composited desktop (see above).
+3. Escapes other than the engine list. These are answered with plain success.
+4. Blocks the driver's CRT allocated while it loaded. Those stay on the process heap.
+5. The AMD legacy driver. That driver is in the `gpu-heap` suite, on the modern runtime.
