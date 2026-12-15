@@ -108,6 +108,11 @@ suites/
                       (#4257), and the drdump 710465 teardown crash
                       reproduced standalone; host only, no rig, skips the driver cases
                       without the driver binaries
+  win7-d3d9/          The player through Windows 7's own d3d9.dll on a faked
+                      kernel, EVR-CP and MPCVR, on the null driver and on
+                      NVIDIA's real 301.42 driver, every heap guarded
+                      (#4257); host only, no rig, skips what it lacks the
+                      binaries for
 ```
 
 ## Unit tests
@@ -201,7 +206,10 @@ The `gpu-heap` suite takes its probe from the `amd-driver` submodule, or from
 `$env:MPC_TEST_AMDPROBE` or `AmdProbeRoot` in `testbed.config.psd1` to work
 against a checkout of your own instead. It builds the probe on first use, and
 needs the driver binaries under test put in place by hand (that submodule's
-`drivers\README.md`); without them its driver cases report Skipped.
+`drivers\README.md`); without them its driver cases report Skipped. The
+`win7-d3d9` suite uses the same submodule's `src\win7rt`, which needs
+Windows 7's `d3d9.dll` and the WDK headers put in place the same way
+(`$env:MPC_TEST_W7RT` or `W7RtRoot` for a checkout of your own; its README).
 
 The installer creates `tests\testbed.config.psd1` (gitignored); edit it to
 point at your target machine (emulator README, *Where it runs*). For a target

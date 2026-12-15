@@ -1,0 +1,82 @@
+# win7-d3d9
+
+The player's D3D9 lifecycle through Windows 7's own `d3d9.dll`, on this host, with every heap that takes
+part on guarded pages.
+
+The machines in clsid2/mpc-hc#4257 run Windows 7, and its D3D9 runtime is not this host's. The
+[amd-driver](../../amd-driver) submodule's `src\win7rt` runs that exact runtime (6.1.7601.17514) inside a
+Windows 10 process. A fake kernel answers its `D3DKMT*` calls, and the user-mode driver under it is either
+the emulator's null driver or a real vendor driver: NVIDIA's `nvd3dumx.dll` 301.42 from the DrDump
+147803366 machine, told it is a GT 240. That README explains how, and what each invented field is.
+
+## Cases
+
+| Case | What runs | Driver |
+|---|---|---|
+| `host-null` | `w7host --evrcp --guard`: create, lock, draw, `PresentEx`, release while bound, reset, teardown | null |
+| `host-nvidia301` | the same | NVIDIA 301.42 |
+| `player-evrcp-null` | a copy of the built player with the proxy `d3d9.dll` beside it, EVR-CP, play 15 s, pause, close | null |
+| `player-mpcvr-null` | the same with MPC Video Renderer in D3D9 mode | null |
+| `player-evrcp-nvidia301` | as `player-evrcp-null` | NVIDIA 301.42 |
+| `player-mpcvr-nvidia301` | as `player-mpcvr-null` | NVIDIA 301.42 |
+
+The guard puts the runtime's and the driver's blocks on their own pages and decommits them on free, so a
+write through a stale pointer faults where it happens. In the player cases it also covers the exe, MPCVR,
+EVR and DXVA2. The themed menus are destroyed on the close, which is where #4257 crashes.
+
+A case fails on any of:
+
+1. a nonzero exit, or a player that hangs on close
+2. the guard's self-test not passing (it writes once after free and once past the end, and both must fault)
+3. a touch of a freed guarded block, a double free, or any access violation beyond the self-test's two
+4. no frame reaching the driver's `Present`, or any present that does not return `S_OK`
+5. a dialog up during playback
+
+Point 4 matters on its own. Until amd-driver e842110, every windowed `PresentEx` under the Win7 runtime
+failed with `E_FAIL`. The runtime was trying to present into this host's real DWM redirection surface. The
+draws still reached the driver and every run looked clean.
+
+## What it needs
+
+Host only, no rig, nothing installed.
+
+1. **The win7rt build**, or what builds it. The suite rebuilds it when the sources are newer. Windows 7's
+   `d3d9.dll` goes in `drivers\d3d9w7.dll`, and the WDK headers in `third_party\wdk-include`. Neither is
+   redistributed (`src\win7rt\README.md`, Setup). Where it looks, in order: `$env:MPC_TEST_W7RT`, `W7RtRoot` in
+   `testbed.config.psd1`, the `amd-driver` submodule, `C:\dev\amd-driver-emulator--win7d3d9`, and
+   `C:\dev\amd-driver-emulator`. The first one with a build, or with what builds one, wins.
+2. **The NVIDIA driver**, for the `nvidia301` cases: `nvd3dumx.dll` 301.42, from `$env:MPC_TEST_NVUMD`,
+   `<root>\drivers\nvd3dumx.dll`, or `C:\dev\mpc-hc-issue4257\drivers\nvidia-301.42\nvd3dumx.dll`. Not
+   redistributed. Without it those cases are skipped.
+3. **A built player and ffmpeg**, for the player cases. ffmpeg writes a 30 s MPEG-4 part 2 clip, which has no
+   DXVA2 profile, so LAV decodes it in software and the renderer is the only D3D9 user.
+4. **`MpcVideoRenderer64.ax`**, for the MPCVR cases: `$env:MPC_TEST_MPCVR` (folder or file), an `MPCVR`
+   folder beside the player, or `C:\dev\mpc-hc-issue4257\w7rt-run\player\MPCVR`. The NVIDIA report had
+   0.11.2.2667.
+
+The player is copied into the results folder and runs from there with `/new` and a portable ini, so the
+build folder and HKCU are untouched. MPCVR's `UseD3D11` lives in HKCU, so the proxy answers that read inside
+the process.
+
+## Results on the host (2026-12-14)
+
+The player is patch893 (PR #4521), and the emulator is e842110.
+
+| Case | Driver presents | Driver draws | Guarded blocks | Result |
+|---|---|---|---|---|
+| `host-null` | 4 | 4 | 327 | pass |
+| `host-nvidia301` | 4 | 4 | 1622 | pass |
+| `player-evrcp-null` | 362 | 361 | 36906 | pass |
+| `player-mpcvr-null` | 369 | 736 | 31825 | pass |
+| `player-evrcp-nvidia301` | 97 | 96 | 41198 | pass |
+| `player-mpcvr-nvidia301` | 156 | 0 | 35205 | pass |
+
+MPCVR draws nothing through NVIDIA's draw entry points. The NVIDIA runs also present fewer frames than the
+null driver. Neither has been looked into, and neither is asserted.
+
+## What it does not cover
+
+1. NVIDIA's kernel-mode driver, and real GPU timing. Submitted work is accepted and never executed.
+2. Escapes other than the engine list. These are answered with plain success.
+3. Blocks the driver's CRT allocated while it loaded. Those stay on the process heap.
+4. The AMD legacy driver. That driver is in the `gpu-heap` suite, on the modern runtime.
