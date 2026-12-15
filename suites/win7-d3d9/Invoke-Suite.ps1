@@ -14,10 +14,12 @@
     beside a copy of the exe, play a clip with EVR-CP or MPC Video Renderer in D3D9 mode, pause and close it
     (the themed menus are destroyed on that close).
 
-    Two variations. The -dwm cases run beside w7host --dwm, a stand-in for Windows 7's DWM, so presents take
+    Four variations. The -dwm cases run beside w7host --dwm, a stand-in for Windows 7's DWM, so presents take
     the composited path a desktop with Aero on takes. The -dxva cases decode H.264 in the driver through
     DXVA2: w7host --decode creates a decoder, and the player plays a 720p H.264 clip with LAV Video on DXVA2
-    native, so decode surfaces made by the driver go to the renderer.
+    native, so decode surfaces made by the driver go to the renderer. The -modechange cases change the display
+    mode under a windowed device, and the -fullscreen cases run in exclusive fullscreen on a desktop of their own
+    (w7desk), taking the display away and giving it back in another mode on NVIDIA's driver.
 
     The guard puts the runtime's and the driver's heap blocks on their own pages and decommits them on free,
     so a write through a stale pointer faults where it happens; in the player cases it also covers the exe,
@@ -71,15 +73,28 @@ $repoRoot  = Split-Path $testsRoot -Parent
 $allCases = 'host-null', 'host-nvidia301',
             'player-evrcp-null', 'player-mpcvr-null', 'player-evrcp-nvidia301', 'player-mpcvr-nvidia301',
             'host-null-dwm', 'player-evrcp-null-dwm', 'player-mpcvr-null-dwm',
-            'host-nvidia301-dxva', 'player-evrcp-nvidia301-dxva', 'player-mpcvr-nvidia301-dxva'
+            'host-nvidia301-dxva', 'player-evrcp-nvidia301-dxva', 'player-mpcvr-nvidia301-dxva',
+            'player-evrcp-null-modechange', 'player-mpcvr-null-modechange',
+            'player-evrcp-nvidia301-modechange', 'player-mpcvr-nvidia301-modechange',
+            'host-null-fullscreen', 'host-nvidia301-fullscreen',
+            'player-evrcp-null-fullscreen', 'player-mpcvr-null-fullscreen',
+            'player-evrcp-nvidia301-fullscreen', 'player-mpcvr-nvidia301-fullscreen'
+# The -modechange cases stage a display mode change at these driver presents (W7RT_MODECHANGE).
+$modeChangeAt = '40,100'
+# The -fullscreen cases run in exclusive fullscreen on a desktop of their own (w7desk) and take the display away
+# at this driver present for this long, giving it back in another mode (W7RT_OCCLUDE). Only a driver that calls the
+# kernel's Present sees it, so NVIDIA's; with the null driver these cases check exclusive mode alone.
+$occludePlayer = '60:2000:m'
+$occludeHost = '2:400:m'
 # Composited (-dwm) cases on NVIDIA's driver are left out: its Blt into a shared surface fails on the fake kernel
 # (the emulator's src\win7rt\README.md, "A composited desktop"). DXVA2 decoding (-dxva) is NVIDIA only: the null
 # driver offers no decoder.
 
 # What NVIDIA's driver has to be told about a GT 240 that is not there: fields of its private adapter record and
 # the reply to the escape that lists the GPU's engines. src\win7rt\README.md, "A real vendor driver", says what
-# each one is.
-$nvPriv = '54=40,74=2000,78=2000,84=800,4b4=1002,ee4=s:\REGISTRY\MACHINE\SYSTEM\CurrentControlSet\Control\Video\{4257w7rt-0000-0000-0000-000000000000}\0000'
+# each one is. +0x4c is the engine class mask; 0x400000 is one of the bits that give the device its 2D engine,
+# which an exclusive fullscreen Blt uses unconditionally (without it, a null write at nvd3dumx+0x9db0ed).
+$nvPriv = '4c=400000,54=40,74=2000,78=2000,84=800,4b4=1002,ee4=s:\REGISTRY\MACHINE\SYSTEM\CurrentControlSet\Control\Video\{4257w7rt-0000-0000-0000-000000000000}\0000'
 $nvEsc  = '30=1,34=d,70=2'
 # For DXVA2 decoding, also the video engine's codec classes in the record (+0x50) and the three video engines,
 # types 7, 8 and 9, in the engine list. The README's "DXVA2 decoding" section says how these were found.
@@ -166,7 +181,8 @@ function Skip { param([string] $Case, [string] $Text) $script:skipped++; Note Ye
 
 $hostExe = Join-Path $root 'build\w7host.exe'
 $shimDir = Join-Path $root 'build\w7shim'
-$outputs = @($hostExe, (Join-Path $shimDir 'd3d9.dll'), (Join-Path $root 'build\nullumd.dll'))
+$deskExe = Join-Path $root 'build\w7desk.exe'
+$outputs = @($hostExe, (Join-Path $shimDir 'd3d9.dll'), (Join-Path $root 'build\nullumd.dll'), $deskExe)
 $oldest = $outputs | Where-Object { Test-Path $_ } | ForEach-Object { (Get-Item $_).LastWriteTime } | Sort-Object | Select-Object -First 1
 $newestSource = Get-ChildItem (Join-Path $root 'src\win7rt') -File -Include *.cpp, *.h -Recurse |
                 ForEach-Object { $_.LastWriteTime } | Sort-Object -Descending | Select-Object -First 1
@@ -196,8 +212,20 @@ function Read-W7Log([string] $Path) {
     $appPresents = 0
     foreach ($l in $lines) { if ($l -match 'w7shim: .* #(\d+) -> ') { $appPresents = [Math]::Max($appPresents, [int]$Matches[1]) } }
     $badPresents = @($lines -match 'w7shim: .* #\d+ -> (?!00000000)[0-9a-f]{8}')
-    $notOk = 0
-    foreach ($l in $lines) { if ($l -match '\((\d+) not S_OK so far\)') { $notOk = [Math]::Max($notOk, [int]$Matches[1]) } }
+    $notOk = 0; $modeChanged = 0; $occluded = 0
+    foreach ($l in $lines) {
+        if ($l -match '\((\d+) not S_OK so far(, (\d+) of them S_PRESENT_MODE_CHANGED)?|w7shim: \d+ application presents, (\d+) not S_OK, (\d+) of them') {
+            $notOk = [Math]::Max($notOk, [int]("$($Matches[1])$($Matches[4])"))
+            if ($Matches[3] -or $Matches[5]) { $modeChanged = [Math]::Max($modeChanged, [int]("$($Matches[3])$($Matches[5])")) }
+        }
+        if ($l -match 'w7shim: .*, (\d+) S_PRESENT_OCCLUDED') { $occluded = [Math]::Max($occluded, [int]$Matches[1]) }
+    }
+    # Devices made after the first staged mode change: the application's reset.
+    $staged = 0; $devicesAfter = 0
+    foreach ($l in $lines) {
+        if ($l -match 'kmt: display mode change #\d+ staged') { $staged++ }
+        elseif ($staged -and $l -match 'kmt: CreateDevice -> ') { $devicesAfter++ }
+    }
     $blocks = 0
     foreach ($l in $lines) { if ($l -match 'guardheap: (\d+) allocations \(') { $blocks = [int]$Matches[1] } }
     [pscustomobject]@{
@@ -220,6 +248,19 @@ function Read-W7Log([string] $Path) {
                         } | Measure-Object -Maximum).Maximum
         AppPresents   = $appPresents
         BadPresents   = $badPresents.Count + $notOk
+        # The same, not counting S_PRESENT_MODE_CHANGED, for the -modechange cases.
+        BadPresentsNotModeChange = @($badPresents | Where-Object { $_ -notmatch ' -> 08760877' }).Count + ($notOk - $modeChanged)
+        # And not counting S_PRESENT_OCCLUDED either, for the -fullscreen cases, whose display is taken away.
+        BadPresentsNotLoss = @($badPresents | Where-Object { $_ -notmatch ' -> 0876087[78]' }).Count + ($notOk - $modeChanged - $occluded)
+        ModeChangedPresents = $modeChanged
+        OccludedPresents = $occluded
+        Occlusions    = @($lines -match 'kmt: display taken away #').Count
+        KernelOccluded = @($lines -match 'D3DKMTPresent #\d+ answered STATUS_GRAPHICS_PRESENT_OCCLUDED').Count
+        KernelModeBack = @($lines -match 'answered STATUS_GRAPHICS_PRESENT_MODE_CHANGED').Count
+        # The runtime takes the display (exclusive mode) through SetVidPnSourceOwner, a stub logged on first use.
+        Exclusive     = @($lines -match 'D3DKMTSetVidPnSourceOwner').Count -gt 0
+        ModeChangesStaged = $staged
+        DevicesAfterChange = $devicesAfter
         Blocks        = $blocks
     }
 }
@@ -228,8 +269,26 @@ function Read-W7Log([string] $Path) {
 # results are in the log as well as the driver's. $Dwm: composited, so a frame reaches the driver as a Blt into the
 # stand-in DWM's surface rather than as a Present, and the surface must have been opened.
 function Judge([string] $C, [string] $Log, $ExitCode, [bool] $NeedApp, [string] $Extra = '', [bool] $Dwm = $false,
-               [bool] $Dxva = $false) {
+               [bool] $Dxva = $false, [bool] $ModeChange = $false, [bool] $NeedReset = $false,
+               [bool] $Fullscreen = $false, [bool] $NeedOcclusion = $false) {
     $r = Read-W7Log $Log
+    if ($Fullscreen) {
+        # $Fullscreen: the runtime must have taken the display. S_PRESENT_OCCLUDED and S_PRESENT_MODE_CHANGED are
+        # what the application may see while it is away and as it comes back. $NeedOcclusion: the driver goes through
+        # the kernel's Present, so the staged loss must have happened.
+        if (-not $r.Exclusive) { Fail $C "the runtime never took the display (no SetVidPnSourceOwner); see $Log"; return }
+        if ($NeedOcclusion -and ($r.Occlusions -lt 1 -or $r.KernelOccluded -lt 1)) { Fail $C "the display was never taken away (too few driver presents?); see $Log"; return }
+        $r.BadPresents = $r.BadPresentsNotLoss
+        $Extra = ", exclusive fullscreen" + $(if ($NeedOcclusion) { ", display taken away: $($r.OccludedPresents) presents answered S_PRESENT_OCCLUDED, $($r.ModeChangedPresents) S_PRESENT_MODE_CHANGED on its return" } else { '' }) + $Extra
+    }
+    if ($ModeChange) {
+        # $ModeChange: S_PRESENT_MODE_CHANGED is the expected answer once a change is staged, until the application
+        # resets; anything else that is not S_OK still fails. $NeedReset: the renderer must have made a new device.
+        if ($r.ModeChangesStaged -lt 1) { Fail $C "no mode change was staged (too few driver presents?); see $Log"; return }
+        if ($NeedReset -and $r.DevicesAfterChange -lt 1) { Fail $C "the renderer made no new device after the mode change; see $Log"; return }
+        $r.BadPresents = $r.BadPresentsNotModeChange
+        $Extra = ", $($r.ModeChangesStaged) mode changes staged, $($r.ModeChangedPresents) presents answered S_PRESENT_MODE_CHANGED, $($r.DevicesAfterChange) devices made after$Extra"
+    }
     if ($Dxva) {
         # $Dxva: the driver must have made an H.264 decoder, and with the player, decoded frames on it.
         if ($r.Decoders -lt 1) { Fail $C "the driver made no decoder ($($r.DecoderFails) CreateDecodeDevice failed); see $Log"; return }
@@ -264,7 +323,7 @@ function Judge([string] $C, [string] $Log, $ExitCode, [bool] $NeedApp, [string] 
     }
 }
 
-$envNames = 'W7RT_LOG', 'W7RT_GUARD', 'W7RT_GUARD_MODULES', 'W7RT_UMD', 'W7RT_UMDPRIV', 'W7RT_ESC_0100000F', 'W7RT_REG_DWORD', 'W7RT_STACKS', 'W7RT_DWM'
+$envNames = 'W7RT_LOG', 'W7RT_GUARD', 'W7RT_GUARD_MODULES', 'W7RT_UMD', 'W7RT_UMDPRIV', 'W7RT_ESC_0100000F', 'W7RT_REG_DWORD', 'W7RT_STACKS', 'W7RT_DWM', 'W7RT_MODECHANGE', 'W7RT_OCCLUDE'
 function Set-W7Env([hashtable] $Values) {
     foreach ($n in $envNames) { Remove-Item "Env:$n" -ErrorAction SilentlyContinue }
     foreach ($k in $Values.Keys) { Set-Item "Env:$k" $Values[$k] }
@@ -311,16 +370,25 @@ foreach ($c in @($Case | Where-Object { $_ -like 'host-*' })) {
         $dwm = Start-StandInDwm $c $umd $driverVars
         if (-not $dwm) { Fail $c "the stand-in DWM did not start; see $OutDir\$c-dwm.log"; continue }
     }
+    $fullscreen = $c -like '*-fullscreen'
     $vars = $driverVars + @{ W7RT_LOG = $log }
     if ($dwm) { $vars.W7RT_DWM = $dwm.Name }
+    if ($fullscreen) { $vars.W7RT_OCCLUDE = $occludeHost }
     Set-W7Env $vars
     $hostArgs = @('--evrcp', '--guard', '--rounds', $Rounds)
     if ($dxva) { $hostArgs += '--decode' }
-    $p = Start-Process $hostExe -ArgumentList ($hostArgs + "`"$runtime`"", "`"$umd`"") -WorkingDirectory $root -NoNewWindow -PassThru
+    if ($fullscreen) { $hostArgs += '--fullscreen' }
+    $hostArgs += "`"$runtime`"", "`"$umd`""
+    # Exclusive fullscreen covers the monitor, so it runs on a desktop of its own; w7desk returns the exit code.
+    $p = if ($fullscreen) {
+        Start-Process $deskExe -ArgumentList (@('--timeout', '110', '--') + "`"$hostExe`"" + $hostArgs) -WorkingDirectory $root -NoNewWindow -PassThru
+    } else {
+        Start-Process $hostExe -ArgumentList $hostArgs -WorkingDirectory $root -NoNewWindow -PassThru
+    }
     $code = if ($p.WaitForExit(120000)) { $p.ExitCode } else { Stop-Process -Id $p.Id -Force; 'hung after 120 s' }
     Set-W7Env @{}
     Stop-StandInDwm $dwm
-    Judge $c $log $code $false '' $composited $dxva
+    Judge $c $log $code $false '' $composited $dxva $false $false $fullscreen ($fullscreen -and $nv)
 }
 
 # --- the player --------------------------------------------------------------
@@ -379,9 +447,14 @@ public delegate bool EnumProc(IntPtr h, IntPtr l);
 [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern int GetWindowText(IntPtr h, System.Text.StringBuilder s, int n);
 [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h);
 [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr h, uint m, IntPtr w, IntPtr l);
+[DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern IntPtr OpenDesktop(string name, uint flags, bool inherit, uint access);
+[DllImport("user32.dll")] public static extern bool EnumDesktopWindows(IntPtr desk, EnumProc cb, IntPtr l);
+[DllImport("user32.dll")] public static extern bool CloseDesktop(IntPtr desk);
 '@ -ErrorAction SilentlyContinue
 
-    # The visible top-level windows of one process, as (handle, class, title).
+    # The visible top-level windows of one process, as (handle, class, title), on $script:desk when a -fullscreen
+    # case has put the player on a desktop of its own (EnumWindows sees only this one).
+    $script:desk = [IntPtr]::Zero
     function Get-ProcWindows([int] $procId) {
         $script:wins = [System.Collections.Generic.List[object]]::new()
         $script:want = $procId
@@ -396,7 +469,8 @@ public delegate bool EnumProc(IntPtr h, IntPtr l);
             }
             $true
         }
-        [void][W7Suite.U]::EnumWindows($cb, [IntPtr]::Zero)
+        if ($script:desk -ne [IntPtr]::Zero) { [void][W7Suite.U]::EnumDesktopWindows($script:desk, $cb, [IntPtr]::Zero) }
+        else { [void][W7Suite.U]::EnumWindows($cb, [IntPtr]::Zero) }
         $script:wins
     }
 
@@ -436,9 +510,39 @@ public delegate bool EnumProc(IntPtr h, IntPtr l);
         # MPCVR keeps UseD3D11 in HKCU, which other players on this desktop share; the proxy answers MPCVR's read
         # of it inside the process instead.
         if ($vr -eq 14) { $vars.W7RT_REG_DWORD = 'UseD3D11=0' }
+        $modeChange = $c -like '*-modechange'
+        if ($modeChange) { $vars.W7RT_MODECHANGE = $modeChangeAt }
+        $fullscreen = $c -like '*-fullscreen'
+        if ($fullscreen) {
+            $vars.W7RT_OCCLUDE = $occludePlayer
+            # MPCVR takes exclusive mode itself once the player is fullscreen, when its own setting says so.
+            if ($vr -eq 14) { $vars.W7RT_REG_DWORD += ';ExclusiveFullscreen=1' }
+        }
         Set-W7Env $vars
-        $p = Start-Process $exe -ArgumentList '/new', '/nocrashreporter', "`"$caseClip`"" -PassThru
-        Set-W7Env @{}
+        $playerArgs = @('/new', '/nocrashreporter', "`"$caseClip`"")
+        $deskProc = $null
+        if ($fullscreen) {
+            # Started in D3D fullscreen, on a desktop of its own so the exclusive window covers nothing anyone sees.
+            # w7desk waits for the player, returns its exit code and names its pid on stderr.
+            $deskName = "w7suite-$PID-$(Get-Random)"
+            $deskErr = Join-Path $OutDir "$c-w7desk.txt"
+            Remove-Item $deskErr -ErrorAction SilentlyContinue
+            $deskProc = Start-Process $deskExe -PassThru -NoNewWindow -RedirectStandardError $deskErr `
+                -ArgumentList (@('--desktop', $deskName, '--timeout', '200', '--', "`"$exe`"", '/d3dfs', '/fullscreen') + $playerArgs)
+            $p = $null
+            $ready = (Get-Date).AddSeconds(30)
+            while (-not $p -and (Get-Date) -lt $ready -and -not $deskProc.HasExited) {
+                Start-Sleep -Milliseconds 200
+                $m = if (Test-Path $deskErr) { Select-String -Path $deskErr -Pattern 'pid (\d+) on desktop' } else { $null }
+                if ($m) { $p = Get-Process -Id ([int]$m.Matches[0].Groups[1].Value) -ErrorAction SilentlyContinue }
+            }
+            Set-W7Env @{}
+            if (-not $p) { Fail $c "w7desk did not start the player; see $deskErr"; continue }
+            $script:desk = [W7Suite.U]::OpenDesktop($deskName, 0, $false, 0x0040)   # DESKTOP_ENUMERATE
+        } else {
+            $p = Start-Process $exe -ArgumentList $playerArgs -PassThru
+            Set-W7Env @{}
+        }
 
         $frame = [IntPtr]::Zero
         $deadline = (Get-Date).AddSeconds(60)
@@ -451,13 +555,20 @@ public delegate bool EnumProc(IntPtr h, IntPtr l);
         if ($frame -ne [IntPtr]::Zero) {
             Start-Sleep -Seconds $PlaySeconds
             if (-not $p.HasExited) {
-                $dialogs = @(Get-ProcWindows $p.Id | Where-Object Class -ne 'MediaPlayerClassicW' | Where-Object { $_.Title })
+                $dialogs = @(Get-ProcWindows $p.Id | Where-Object Class -ne 'MediaPlayerClassicW' |
+                             Where-Object { $_.Title -and $_.Title -ne 'MPC-HC D3D Fullscreen' })
                 [void][W7Suite.U]::PostMessage($frame, 0x0111, [IntPtr]888, [IntPtr]::Zero)   # ID_PLAY_PAUSE
                 Start-Sleep -Seconds $PauseSeconds
             }
             if (-not $p.HasExited) { [void][W7Suite.U]::PostMessage($frame, 0x0112, [IntPtr]0xF060, [IntPtr]::Zero) }   # SC_CLOSE
         }
-        $code = if ($p.WaitForExit(60000)) { $p.ExitCode } else { Stop-Process -Id $p.Id -Force; 'hung after close' }
+        if ($deskProc) {
+            # Not this process's child, so its exit code comes from w7desk.
+            $code = if ($deskProc.WaitForExit(60000)) { $deskProc.ExitCode } else { Stop-Process -Id $p.Id -Force; [void]$deskProc.WaitForExit(15000); 'hung after close' }
+            [void][W7Suite.U]::CloseDesktop($script:desk); $script:desk = [IntPtr]::Zero
+        } else {
+            $code = if ($p.WaitForExit(60000)) { $p.ExitCode } else { Stop-Process -Id $p.Id -Force; 'hung after close' }
+        }
         Stop-StandInDwm $dwm
 
         if ($frame -eq [IntPtr]::Zero) {
@@ -467,7 +578,10 @@ public delegate bool EnumProc(IntPtr h, IntPtr l);
         } else {
             # The proxy logs present #1 and every 100th, so this is a lower bound.
             $app = (Read-W7Log $log).AppPresents
-            Judge $c $log $code $true ", every application present S_OK (at least $app)" $composited $dxva
+            # EVR-CP resets on S_PRESENT_MODE_CHANGED (DX9AllocatorPresenter.cpp, Paint); MPCVR 0.11.2 in D3D9 mode
+            # does not, and goes on presenting, so for it the case checks only that nothing else goes wrong.
+            $what = if ($modeChange -or $fullscreen) { ", every other application present S_OK" } else { ", every application present S_OK (at least $app)" }
+            Judge $c $log $code $true $what $composited $dxva $modeChange ($modeChange -and $vr -eq 11) $fullscreen ($fullscreen -and $nv)
         }
     }
 }
