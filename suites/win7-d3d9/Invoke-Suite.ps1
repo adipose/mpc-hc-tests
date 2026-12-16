@@ -14,12 +14,14 @@
     beside a copy of the exe, play a clip with EVR-CP or MPC Video Renderer in D3D9 mode, pause and close it
     (the themed menus are destroyed on that close).
 
-    Four variations. The -dwm cases run beside w7host --dwm, a stand-in for Windows 7's DWM, so presents take
+    Six variations. The -dwm cases run beside w7host --dwm, a stand-in for Windows 7's DWM, so presents take
     the composited path a desktop with Aero on takes. The -dxva cases decode H.264 in the driver through
     DXVA2: w7host --decode creates a decoder, and the player plays a 720p H.264 clip with LAV Video on DXVA2
     native, so decode surfaces made by the driver go to the renderer. The -modechange cases change the display
     mode under a windowed device, and the -fullscreen cases run in exclusive fullscreen on a desktop of their own
-    (w7desk), taking the display away and giving it back in another mode on NVIDIA's driver.
+    (w7desk), taking the display away and giving it back in another mode on NVIDIA's driver. The -modefail
+    cases also make putting the fullscreen mode back fail, and the -removed cases remove the device under the
+    player as a driver reset (TDR) does.
 
     The guard puts the runtime's and the driver's heap blocks on their own pages and decommits them on free,
     so a write through a stale pointer faults where it happens; in the player cases it also covers the exe,
@@ -78,7 +80,18 @@ $allCases = 'host-null', 'host-nvidia301',
             'player-evrcp-nvidia301-modechange', 'player-mpcvr-nvidia301-modechange',
             'host-null-fullscreen', 'host-nvidia301-fullscreen',
             'player-evrcp-null-fullscreen', 'player-mpcvr-null-fullscreen',
-            'player-evrcp-nvidia301-fullscreen', 'player-mpcvr-nvidia301-fullscreen'
+            'player-evrcp-nvidia301-fullscreen', 'player-mpcvr-nvidia301-fullscreen',
+            'player-evrcp-nvidia301-fullscreen-modefail', 'player-mpcvr-nvidia301-fullscreen-modefail',
+            'player-evrcp-nvidia301-removed', 'player-mpcvr-nvidia301-removed',
+            'player-evrcp-nvidia301-fullscreen-removed', 'player-mpcvr-nvidia301-fullscreen-removed'
+# The -removed cases remove the device at this driver present, as a driver reset (TDR) does (W7RT_REMOVE). Neither
+# renderer recovers from it: on a D3D9Ex device TestCooperativeLevel answers S_OK, which EVR-CP waits on for
+# D3DERR_DEVICENOTRESET, and MPCVR presents on into D3DERR_DEVICELOST. So these check only that the device goes
+# away cleanly. NVIDIA only, like -modefail: the null driver never calls the kernel.
+$removeAt = '60'
+# The -modefail cases are -fullscreen with restoring the mode failing when the display comes back
+# (W7RT_MODEFAIL): this many of the kernel's SetDisplayMode calls fail. EVR-CP must then make a new device.
+$modeFailCount = '3'
 # The -modechange cases stage a display mode change at these driver presents (W7RT_MODECHANGE).
 $modeChangeAt = '40,100'
 # The -fullscreen cases run in exclusive fullscreen on a desktop of their own (w7desk) and take the display away
@@ -226,6 +239,12 @@ function Read-W7Log([string] $Path) {
         if ($l -match 'kmt: display mode change #\d+ staged') { $staged++ }
         elseif ($staged -and $l -match 'kmt: CreateDevice -> ') { $devicesAfter++ }
     }
+    # Devices made after the device was removed or restoring the mode failed: the application's rebuild.
+    $lost = $false; $devicesAfterLoss = 0
+    foreach ($l in $lines) {
+        if ($l -match 'kmt: device removal #|D3DKMTSetDisplayMode #\d+ on device \w+ answered') { $lost = $true }
+        elseif ($lost -and $l -match 'kmt: CreateDevice -> ') { $devicesAfterLoss++ }
+    }
     $blocks = 0
     foreach ($l in $lines) { if ($l -match 'guardheap: (\d+) allocations \(') { $blocks = [int]$Matches[1] } }
     [pscustomobject]@{
@@ -259,6 +278,11 @@ function Read-W7Log([string] $Path) {
         KernelModeBack = @($lines -match 'answered STATUS_GRAPHICS_PRESENT_MODE_CHANGED').Count
         # The runtime takes the display (exclusive mode) through SetVidPnSourceOwner, a stub logged on first use.
         Exclusive     = @($lines -match 'D3DKMTSetVidPnSourceOwner').Count -gt 0
+        NotOk         = $notOk
+        Removals      = @($lines -match 'kmt: device removal #').Count
+        KernelRemoved = @($lines -match 'answered STATUS_DEVICE_REMOVED').Count
+        ModeFails     = @($lines -match 'D3DKMTSetDisplayMode #\d+ on device \w+ answered').Count
+        DevicesAfterLoss = $devicesAfterLoss
         ModeChangesStaged = $staged
         DevicesAfterChange = $devicesAfter
         Blocks        = $blocks
@@ -270,7 +294,8 @@ function Read-W7Log([string] $Path) {
 # stand-in DWM's surface rather than as a Present, and the surface must have been opened.
 function Judge([string] $C, [string] $Log, $ExitCode, [bool] $NeedApp, [string] $Extra = '', [bool] $Dwm = $false,
                [bool] $Dxva = $false, [bool] $ModeChange = $false, [bool] $NeedReset = $false,
-               [bool] $Fullscreen = $false, [bool] $NeedOcclusion = $false) {
+               [bool] $Fullscreen = $false, [bool] $NeedOcclusion = $false, [bool] $Removed = $false,
+               [bool] $ModeFail = $false, [bool] $NeedRebuild = $false) {
     $r = Read-W7Log $Log
     if ($Fullscreen) {
         # $Fullscreen: the runtime must have taken the display. S_PRESENT_OCCLUDED and S_PRESENT_MODE_CHANGED are
@@ -280,6 +305,19 @@ function Judge([string] $C, [string] $Log, $ExitCode, [bool] $NeedApp, [string] 
         if ($NeedOcclusion -and ($r.Occlusions -lt 1 -or $r.KernelOccluded -lt 1)) { Fail $C "the display was never taken away (too few driver presents?); see $Log"; return }
         $r.BadPresents = $r.BadPresentsNotLoss
         $Extra = ", exclusive fullscreen" + $(if ($NeedOcclusion) { ", display taken away: $($r.OccludedPresents) presents answered S_PRESENT_OCCLUDED, $($r.ModeChangedPresents) S_PRESENT_MODE_CHANGED on its return" } else { '' }) + $Extra
+    }
+    if ($ModeFail) {
+        # $ModeFail: restoring the mode must have failed. $NeedRebuild: the renderer must have made a new device.
+        if ($r.ModeFails -lt 1) { Fail $C "restoring the mode never failed (the display never came back?); see $Log"; return }
+        if ($NeedRebuild -and $r.DevicesAfterLoss -lt 1) { Fail $C "the renderer made no new device after restoring the mode failed; see $Log"; return }
+        $Extra = ", restoring the mode failed $($r.ModeFails) times, $($r.DevicesAfterLoss) devices made after$Extra"
+    }
+    if ($Removed) {
+        # $Removed: the device must have been removed under the application. What it presents after is expected to
+        # fail, so presents are not judged; that the device goes away cleanly is.
+        if ($r.Removals -lt 1 -or $r.KernelRemoved -lt 1) { Fail $C "the device was never removed (too few driver presents?); see $Log"; return }
+        $r.BadPresents = 0
+        $Extra = ", device removed: $($r.NotOk) application presents failed after, $($r.DevicesAfterLoss) devices made after$Extra"
     }
     if ($ModeChange) {
         # $ModeChange: S_PRESENT_MODE_CHANGED is the expected answer once a change is staged, until the application
@@ -323,7 +361,7 @@ function Judge([string] $C, [string] $Log, $ExitCode, [bool] $NeedApp, [string] 
     }
 }
 
-$envNames = 'W7RT_LOG', 'W7RT_GUARD', 'W7RT_GUARD_MODULES', 'W7RT_UMD', 'W7RT_UMDPRIV', 'W7RT_ESC_0100000F', 'W7RT_REG_DWORD', 'W7RT_STACKS', 'W7RT_DWM', 'W7RT_MODECHANGE', 'W7RT_OCCLUDE'
+$envNames = 'W7RT_LOG', 'W7RT_GUARD', 'W7RT_GUARD_MODULES', 'W7RT_UMD', 'W7RT_UMDPRIV', 'W7RT_ESC_0100000F', 'W7RT_REG_DWORD', 'W7RT_STACKS', 'W7RT_DWM', 'W7RT_MODECHANGE', 'W7RT_OCCLUDE', 'W7RT_REMOVE', 'W7RT_MODEFAIL'
 function Set-W7Env([hashtable] $Values) {
     foreach ($n in $envNames) { Remove-Item "Env:$n" -ErrorAction SilentlyContinue }
     foreach ($k in $Values.Keys) { Set-Item "Env:$k" $Values[$k] }
@@ -512,12 +550,16 @@ public delegate bool EnumProc(IntPtr h, IntPtr l);
         if ($vr -eq 14) { $vars.W7RT_REG_DWORD = 'UseD3D11=0' }
         $modeChange = $c -like '*-modechange'
         if ($modeChange) { $vars.W7RT_MODECHANGE = $modeChangeAt }
-        $fullscreen = $c -like '*-fullscreen'
+        $fullscreen = $c -like '*-fullscreen*'
+        $removed = $c -like '*-removed'
+        $modeFail = $c -like '*-modefail'
         if ($fullscreen) {
-            $vars.W7RT_OCCLUDE = $occludePlayer
+            if (-not $removed) { $vars.W7RT_OCCLUDE = $occludePlayer }
             # MPCVR takes exclusive mode itself once the player is fullscreen, when its own setting says so.
             if ($vr -eq 14) { $vars.W7RT_REG_DWORD += ';ExclusiveFullscreen=1' }
         }
+        if ($removed) { $vars.W7RT_REMOVE = $removeAt }
+        if ($modeFail) { $vars.W7RT_MODEFAIL = $modeFailCount }
         Set-W7Env $vars
         $playerArgs = @('/new', '/nocrashreporter', "`"$caseClip`"")
         $deskProc = $null
@@ -580,8 +622,9 @@ public delegate bool EnumProc(IntPtr h, IntPtr l);
             $app = (Read-W7Log $log).AppPresents
             # EVR-CP resets on S_PRESENT_MODE_CHANGED (DX9AllocatorPresenter.cpp, Paint); MPCVR 0.11.2 in D3D9 mode
             # does not, and goes on presenting, so for it the case checks only that nothing else goes wrong.
-            $what = if ($modeChange -or $fullscreen) { ", every other application present S_OK" } else { ", every application present S_OK (at least $app)" }
-            Judge $c $log $code $true $what $composited $dxva $modeChange ($modeChange -and $vr -eq 11) $fullscreen ($fullscreen -and $nv)
+            $what = if ($removed) { '' } elseif ($modeChange -or $fullscreen) { ", every other application present S_OK" } else { ", every application present S_OK (at least $app)" }
+            Judge $c $log $code $true $what $composited $dxva $modeChange ($modeChange -and $vr -eq 11) $fullscreen ($fullscreen -and $nv -and -not $removed) `
+                $removed $modeFail ($modeFail -and $vr -eq 11)
         }
     }
 }

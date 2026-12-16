@@ -35,6 +35,12 @@ the emulator's null driver or a real vendor driver: NVIDIA's `nvd3dumx.dll` 301.
 | `player-mpcvr-null-fullscreen` | as `player-mpcvr-null`, in fullscreen with MPCVR's exclusive mode on | null |
 | `player-evrcp-nvidia301-fullscreen` | as `player-evrcp-null-fullscreen`, and the display taken away for 2 s at driver present 60 | NVIDIA 301.42 |
 | `player-mpcvr-nvidia301-fullscreen` | as `player-mpcvr-null-fullscreen`, the same way | NVIDIA 301.42 |
+| `player-evrcp-nvidia301-fullscreen-modefail` | as `player-evrcp-nvidia301-fullscreen`, and putting the mode back fails when the display returns | NVIDIA 301.42 |
+| `player-mpcvr-nvidia301-fullscreen-modefail` | as `player-mpcvr-nvidia301-fullscreen`, the same way | NVIDIA 301.42 |
+| `player-evrcp-nvidia301-removed` | as `player-evrcp-nvidia301`, with the device removed at driver present 60, as a driver reset (TDR) does | NVIDIA 301.42 |
+| `player-mpcvr-nvidia301-removed` | as `player-mpcvr-nvidia301`, the same way | NVIDIA 301.42 |
+| `player-evrcp-nvidia301-fullscreen-removed` | as `player-evrcp-nvidia301-removed`, in D3D fullscreen | NVIDIA 301.42 |
+| `player-mpcvr-nvidia301-fullscreen-removed` | as `player-mpcvr-nvidia301-removed`, in exclusive fullscreen | NVIDIA 301.42 |
 
 The `-dwm` cases start the emulator's stand-in for the Windows 7 DWM (`w7host --dwm`) as a second process. That
 covers what most Windows 7 users ran, Aero on. Each frame is then blitted into the stand-in's shared redirection
@@ -63,6 +69,21 @@ another mode (`W7RT_OCCLUDE`), as Alt+Tab or another program going fullscreen do
 The runtime puts the fullscreen mode back itself when the display returns, so no application reset is expected.
 The null driver never calls the kernel's `Present`, so with it these cases check exclusive mode alone. The
 emulator README's "Losing the device" has the detail.
+
+The `-modefail` cases make the runtime's own repair fail: when the display comes back, the kernel refuses the
+first three `D3DKMTSetDisplayMode` calls (`W7RT_MODEFAIL`), as when another program still holds it. The
+application then gets `S_PRESENT_MODE_CHANGED` in fullscreen. The EVR-CP case also fails when no new device is
+made after; EVR-CP makes a new exclusive device and plays on. MPCVR gets the one `S_PRESENT_MODE_CHANGED` and
+carries on with S_OK.
+
+The `-removed` cases remove the device under the player at driver present 60 (`W7RT_REMOVE`): every device that
+exists then gets `STATUS_DEVICE_REMOVED` from the kernel and reports itself reset, and a new device would work.
+They fail when the removal never happened, and otherwise judge only the close, because neither renderer
+recovers. The runtime gives `D3DERR_DEVICELOST` from `PresentEx`, and `TestCooperativeLevel` answers S_OK on an Ex
+device. EVR-CP resets only on `D3DERR_DEVICENOTRESET` from it (`DX9AllocatorPresenter.cpp`, Paint), so it stops
+presenting and the picture freezes. MPCVR presents on into `D3DERR_DEVICELOST` and never resets. That is a
+playback bug of its own, not #4257, and it is reported in the results rather than asserted. NVIDIA only: the
+null driver never calls the kernel.
 
 NVIDIA's driver needs one more field in its adapter record for exclusive fullscreen, the engine class mask at
 +0x4c. Without it the device has no 2D engine object, which a fullscreen `Blt` uses anyway, and the player crashes
@@ -155,6 +176,17 @@ Display loss, with the engine class mask set for every NVIDIA case (all the case
 | `player-evrcp-nvidia301-fullscreen` | 178 | 220 | 42378 | 26 `S_PRESENT_OCCLUDED`, then S_OK | pass |
 | `player-mpcvr-nvidia301-fullscreen` | 251 | 4 | 34035 | all S_OK, though the kernel answered its flips occluded | pass |
 
+Losses the runtime does not repair itself (2026-12-15; all 22 cases above passed again on the same build):
+
+| Case | Driver presents | Driver draws | Guarded blocks | What the application saw | Result |
+|---|---|---|---|---|---|
+| `player-evrcp-nvidia301-fullscreen-modefail` | 220 | 401 | 45915 | 50 `S_PRESENT_OCCLUDED`, 1 `S_PRESENT_MODE_CHANGED`, 1 new device | pass |
+| `player-mpcvr-nvidia301-fullscreen-modefail` | 247 | 2 | 33984 | 1 `S_PRESENT_MODE_CHANGED`, no new device | pass |
+| `player-evrcp-nvidia301-removed` | 60 | 59 | 36858 | `D3DERR_DEVICELOST`, then no more presents, no new device | pass |
+| `player-mpcvr-nvidia301-removed` | 60 | 0 | 34191 | 232 `D3DERR_DEVICELOST`, no new device | pass |
+| `player-evrcp-nvidia301-fullscreen-removed` | 60 | 99 | 37850 | `D3DERR_DEVICELOST`, then no more presents, no new device | pass |
+| `player-mpcvr-nvidia301-fullscreen-removed` | 60 | 1 | 31706 | 306 `D3DERR_DEVICELOST`, no new device | pass |
+
 MPCVR draws nothing through NVIDIA's draw entry points, with or without DXVA2. The NVIDIA runs also present fewer
 frames than the null driver. Neither has been looked into, and neither is asserted.
 
@@ -165,8 +197,7 @@ frames than the null driver. Neither has been looked into, and neither is assert
 3. Escapes other than the engine list. These are answered with plain success.
 4. Blocks the driver's CRT allocated while it loaded. Those stay on the process heap.
 5. The AMD legacy driver. That driver is in the `gpu-heap` suite, on the modern runtime.
-6. A fullscreen loss the runtime cannot recover from itself (its `D3D9SetDisplayModeLH` failing), which is when
-   an application would see `S_PRESENT_MODE_CHANGED` in fullscreen and reset. A window can never be the
-   foreground window on the `-fullscreen` cases' own desktop.
+6. Real focus changes in fullscreen. A window can never be the foreground window on the `-fullscreen` cases' own
+   desktop, so a loss is staged in the kernel rather than caused by Alt+Tab.
 7. What the decoder writes. The surfaces are made and handed round, but the decode is never executed, so they
    hold nothing.
