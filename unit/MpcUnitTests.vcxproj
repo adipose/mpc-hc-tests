@@ -20,7 +20,7 @@
          projects inherit it and their libs land where a solution build
          puts them (bin\lib\<cfg>_x64). -->
     <SolutionDir Condition="'$(SolutionDir)'=='' Or '$(SolutionDir)'=='*Undefined*'">$([System.IO.Path]::GetFullPath('$(MSBuildThisFileDirectory)..\..\'))</SolutionDir>
-    <!-- libass.vcxproj merges freetype2/fribidi/harfbuzz/iconv/zlib/unibreak
+    <!-- libass.vcxproj merges freetype2/fribidi/harfbuzz/zlib/unibreak
          into its lib but names them only as solution-level dependencies.
          Without the solution the order has to come from here: references
          build one at a time, in the order listed below. -->
@@ -87,6 +87,8 @@
     <ClCompile Include="test_LibassConcurrency.cpp" />
     <ClCompile Include="test_LibassUtf8Names.cpp" />
     <ClCompile Include="test_LibassText.cpp" />
+    <!-- DecodeSubtitleBytes came with the libiconv removal (#4257) -->
+    <ClCompile Include="test_LibassDecode.cpp" Condition="!Exists('..\..\src\thirdparty\libiconv\libiconv.vcxproj')" />
     <ClCompile Include="test_BitmapSubs.cpp" />
     <ClCompile Include="test_DSUtilText.cpp" />
     <ClCompile Include="test_DualSubPicProvider.cpp" />
@@ -161,7 +163,8 @@
       <Project>{2fcd4b66-9cf9-4c8f-bc70-37cd20002d49}</Project>
       <LinkLibraryDependencies>false</LinkLibraryDependencies>
     </ProjectReference>
-    <ProjectReference Include="..\..\src\thirdparty\libiconv\libiconv.vcxproj">
+    <!-- only branches older than the libiconv removal (#4257) still have it -->
+    <ProjectReference Include="..\..\src\thirdparty\libiconv\libiconv.vcxproj" Condition="Exists('..\..\src\thirdparty\libiconv\libiconv.vcxproj')">
       <Project>{1704ea01-6b21-4362-9f1f-44d25cf2e0d7}</Project>
       <LinkLibraryDependencies>false</LinkLibraryDependencies>
     </ProjectReference>
