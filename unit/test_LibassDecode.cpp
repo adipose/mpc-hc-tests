@@ -63,6 +63,17 @@ namespace
         }
         return s;
     }
+
+    // what the system code page makes of bytes, as UTF-8, so a test holds on
+    // any machine
+    std::string AcpToUtf8(const std::string& bytes)
+    {
+        std::wstring w(MultiByteToWideChar(CP_ACP, 0, bytes.data(), (int)bytes.size(), nullptr, 0), L'\0');
+        MultiByteToWideChar(CP_ACP, 0, bytes.data(), (int)bytes.size(), &w[0], (int)w.size());
+        std::string s(WideCharToMultiByte(CP_UTF8, 0, w.data(), (int)w.size(), nullptr, 0, nullptr, nullptr), '\0');
+        WideCharToMultiByte(CP_UTF8, 0, w.data(), (int)w.size(), &s[0], (int)s.size(), nullptr, nullptr);
+        return s;
+    }
 }
 
 TEST(LibassDecode, Utf8IsKept)
@@ -105,7 +116,8 @@ TEST(LibassDecode, InvalidUtf8UsesTheStyleCodePage)
     // "Кот" in Windows-1251 is not valid UTF-8
     std::string cp1251 = "\xCA\xEE\xF2";
     EXPECT_EQ(Decode(cp1251, 1251), "\xD0\x9A\xD0\xBE\xD1\x82");
-    EXPECT_EQ(Decode(cp1251, 0), cp1251) << "no charset: the bytes go to libass as they are";
+    EXPECT_EQ(Decode(cp1251, 0), AcpToUtf8(cp1251)) << "code page 0 converts from the system code page";
+    EXPECT_NE(Decode(cp1251, 0), cp1251) << "invalid UTF-8 never reaches libass";
 }
 
 namespace
@@ -171,5 +183,27 @@ TEST(LibassDecode, ReadsACodePageFile)
     CStringW bad = testutil::WriteTemp(L"libass-decode-bad.ass", utf16.data(), utf16.size() * sizeof(wchar_t));
     lib = ass_library_init();
     EXPECT_EQ(ReadAssFile(lib, bad, style), nullptr) << "invalid UTF-16 fails the load";
+    ass_library_done(lib);
+}
+
+TEST(LibassDecode, DefaultCharsetReadsFromTheSystemCodePage)
+{
+    // DEFAULT_CHARSET is the default style's charset unless the user picks
+    // one, and CharSetToCodePage turns it into 0 (CP_ACP). An even number of
+    // bytes, so a DBCS system code page cannot pair the last one with '\r'.
+    const std::string text = "\xCA\xEE\xF2\xE5";
+    CStringA bytes;
+    bytes.Format(assFile, text.c_str());
+    CStringW path = testutil::WriteTemp(L"libass-decode-acp.ass", (LPCSTR)bytes, bytes.GetLength());
+
+    ASS_Library* lib = ass_library_init();
+    STSStyle style;
+    style.charSet = DEFAULT_CHARSET;
+    ASS_Track* track = ReadAssFile(lib, path, style);
+    ASSERT_NE(track, nullptr);
+    ASSERT_EQ(track->n_events, 2);
+    EXPECT_EQ(std::string(track->events[0].Text), AcpToUtf8(text));
+    EXPECT_STREQ(track->events[1].Text, "Last");
+    ass_free_track(track);
     ass_library_done(lib);
 }
