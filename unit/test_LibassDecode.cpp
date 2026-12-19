@@ -232,38 +232,58 @@ TEST(LibassDecode, FeSwitchesCharsetInsideTheText)
               Lines({ "[Events]", shortFormat, "Dialogue: 0,0:00:01.00,0:00:02.00,Lat,a, {\\fe204}" + kotUtf8 }));
 }
 
+namespace
+{
+    // line for line what CTextFile reads, which STS uses for the file, and
+    // the lines of what libass is given, without its BOM
+    void ExpectSameLinesAsCTextFile(const std::string& file, const std::string& out, const wchar_t* name)
+    {
+        CTextFile f(CTextFile::UTF8);
+        ASSERT_TRUE(f.Open(testutil::WriteTemp(name, file)));
+        std::vector<std::string> isr, libass;
+        CStringW line;
+        while (f.ReadString(line)) {
+            isr.push_back(mpctest::ToUtf8(line, line.GetLength()));
+        }
+        EXPECT_EQ(f.GetEncoding(), CTextFile::UTF8);
+        // no line after a final line end, as CTextFile reads it
+        for (size_t pos = 3; pos < out.size();) {
+            size_t eol = out.find("\r\n", pos);
+            libass.push_back(out.substr(pos, eol == std::string::npos ? std::string::npos : eol - pos));
+            if (eol == std::string::npos) {
+                break;
+            }
+            pos = eol + 2;
+        }
+        EXPECT_EQ(libass, isr);
+    }
+}
+
 TEST(LibassDecode, DamagedUtf8WithBomStaysUtf8AsTheInternalRendererReadsIt)
 {
-    // A UTF-8 BOM keeps CTextFile in UTF-8 whatever follows: a bad sequence
-    // is one '?', a lead byte taking the bytes it announces with it, and a
-    // sequence cut short by the end of the file is dropped. Never the ANSI
-    // path, which would also turn the BOM into three characters.
+    // A UTF-8 BOM keeps CTextFile in UTF-8 whatever follows: each bad byte is
+    // one '?' and the next byte is read as usual, and a sequence cut short by
+    // the end of the file is dropped. Never the ANSI path, which would also
+    // turn the BOM into three characters.
     std::string file = bomUtf8 + Lines({ Event("Default", cafe1252 + " au lait"), Event("Default", "a\x80" "b\xC0\xAF" "c" + kotUtf8),
                                          Event("Default", "\xE0\x80\x80" "d\xED\xA0\x80" "e") }) + "x\xE2\x82";
     Styles styles = { { "Default", RUSSIAN_CHARSET } };
     std::string out = Decode(file, RUSSIAN_CHARSET, styles);
-    std::string head = bomUtf8 + Lines({ Event("Default", "caf?u lait"), Event("Default", "a?b??c" + kotUtf8) });
+    std::string head = bomUtf8 + Lines({ Event("Default", "caf? au lait"), Event("Default", "a?b??c" + kotUtf8) });
     EXPECT_EQ(out.substr(0, head.size()), head) << "the BOM stays, libass skips it";
     EXPECT_EQ(out.substr(out.size() - 3), "\r\nx");
 
-    // line for line what CTextFile reads, which STS uses for the file
-    CTextFile f(CTextFile::UTF8);
-    ASSERT_TRUE(f.Open(testutil::WriteTemp(L"libass-decode-bom-damaged.ass", file)));
-    std::vector<std::string> isr, libass;
-    CStringW line;
-    while (f.ReadString(line)) {
-        isr.push_back(mpctest::ToUtf8(line, line.GetLength()));
-    }
-    EXPECT_EQ(f.GetEncoding(), CTextFile::UTF8);
-    for (size_t pos = 3;;) {
-        size_t eol = out.find("\r\n", pos);
-        libass.push_back(out.substr(pos, eol == std::string::npos ? std::string::npos : eol - pos));
-        if (eol == std::string::npos) {
-            break;
-        }
-        pos = eol + 2;
-    }
-    EXPECT_EQ(libass, isr);
+    ExpectSameLinesAsCTextFile(file, out, L"libass-decode-bom-damaged.ass");
+}
+
+TEST(LibassDecode, DamagedUtf8WithBomKeepsTheLineEndAfterABadLeadByte)
+{
+    // 0xE9 announces two continuation bytes, and the line end is not them
+    std::string file = bomUtf8 + Lines({ Event("Default", cafe1252), Event("Default", "next") });
+    std::string out = Decode(file, RUSSIAN_CHARSET, { { "Default", RUSSIAN_CHARSET } });
+    EXPECT_EQ(out, bomUtf8 + Lines({ Event("Default", "caf?"), Event("Default", "next") }));
+
+    ExpectSameLinesAsCTextFile(file, out, L"libass-decode-bom-damaged-eol.ass");
 }
 
 namespace

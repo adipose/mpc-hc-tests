@@ -150,6 +150,34 @@ TEST(TextFile, InvalidUtf8AfterABomDoesNotSplitTheLine)
     EXPECT_EQ(lines[0], L"ab?cd");
 }
 
+// A bad lead byte used to take the bytes it announced with it, even when they
+// were not continuation bytes: "caf\xE9 au lait" read as "caf?u lait", and a
+// line end among them joined two lines.
+TEST(TextFile, InvalidUtf8LeadByteAfterABomKeepsTheBytesAfterIt)
+{
+    CTextFile f(CTextFile::UTF8);
+    ASSERT_TRUE(f.Open(WriteTemp(L"bom-bad-lead.txt", std::string("\xEF\xBB\xBF" "caf\xE9 au lait\ncaf\xE9\nsecond\n"))));
+    auto lines = ReadLines(f);
+    ASSERT_EQ(lines.size(), (size_t)3);
+    EXPECT_EQ(lines[0], L"caf? au lait");
+    EXPECT_EQ(lines[1], L"caf?");
+    EXPECT_EQ(lines[2], L"second");
+    EXPECT_EQ(f.GetEncoding(), CTextFile::UTF8);
+}
+
+TEST(TextFile, InvalidUtf8LeadByteAfterABomKeepsTheBytesAfterItAnsi)
+{
+    // The CStringA overload still ends a line at a bad byte, so only check
+    // that no byte after it goes missing.
+    CTextFile f(CTextFile::UTF8);
+    ASSERT_TRUE(f.Open(WriteTemp(L"bom-bad-lead-a.txt", std::string("\xEF\xBB\xBF" "caf\xE9 au lait"))));
+    CStringA all, line;
+    while (f.ReadString(line)) {
+        all += line;
+    }
+    EXPECT_EQ(all, "caf? au lait");
+}
+
 TEST(TextFile, TruncatedUtf8SequenceAtEndOfFile)
 {
     CTextFile f(CTextFile::UTF8);
