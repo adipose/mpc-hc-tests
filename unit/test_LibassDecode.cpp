@@ -22,6 +22,7 @@
 #include "TestUtil.h"
 #include "../../src/Subtitles/STS.h"
 #include "../../src/Subtitles/LibassContext.h"
+#include <map>
 #include <string>
 
 // External SSA/ASS files for libass used to be read in text mode and recoded
@@ -30,6 +31,11 @@
 // recoding with Win32 and also understands UTF-16/UTF-32 BOMs, which libass
 // never did. ReadAssFile reads the file in binary mode, so a 0x1A byte (the
 // low byte of U+041A in UTF-16LE) no longer ends the file.
+//
+// A file that is not Unicode is converted the way the internal renderer
+// converts it: each event and Style line with the charset of the style it
+// names, with \fe switching inside the text, and the user's charset replacing
+// a style charset of 0 (ANSI) or 1 (DEFAULT).
 
 namespace
 {
@@ -37,10 +43,20 @@ namespace
     const std::string textUtf8 = "A\xD0\x9A\xF0\x9F\x98\x80";
     const std::string bomUtf8 = "\xEF\xBB\xBF";
 
-    std::string Decode(const std::string& bytes, UINT cp, bool* ok = nullptr)
+    // style Encodings by raw name, as STS keeps an ANSI file's names
+    using Styles = std::map<std::string, int>;
+
+    std::string Decode(const std::string& bytes, int overrideCharSet, const Styles& styles = {}, bool* ok = nullptr)
     {
         std::string out = "untouched";
-        bool r = DecodeSubtitleBytes(bytes.data(), bytes.size(), cp, out);
+        bool r = DecodeSubtitleBytes(bytes.data(), bytes.size(), overrideCharSet, [&](const CStringW& name) {
+            std::string raw;
+            for (int i = 0; i < name.GetLength(); i++) {
+                raw.push_back((char)name[i]);
+            }
+            auto it = styles.find(raw);
+            return it != styles.end() ? it->second : DEFAULT_CHARSET;
+        }, out);
         if (ok) {
             *ok = r;
         } else {
@@ -51,8 +67,9 @@ namespace
 
     bool Rejects(const std::string& bytes)
     {
-        std::string out;
-        return !DecodeSubtitleBytes(bytes.data(), bytes.size(), 1252, out);
+        bool ok;
+        Decode(bytes, RUSSIAN_CHARSET, {}, &ok);
+        return !ok;
     }
 
     std::string Bytes(std::initializer_list<int> b)
@@ -74,30 +91,59 @@ namespace
         WideCharToMultiByte(CP_UTF8, 0, w.data(), (int)w.size(), &s[0], (int)s.size(), nullptr, nullptr);
         return s;
     }
+
+    std::string Lines(std::initializer_list<std::string> lines)
+    {
+        std::string s;
+        for (const auto& l : lines) {
+            s += l + "\r\n";
+        }
+        return s;
+    }
+
+    const std::string styleFormat = "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding";
+    const std::string eventFormat = "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text";
+
+    std::string Style(const std::string& name, int encoding)
+    {
+        return "Style: " + name + ",Arial,20,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,2,2,10,10,10," + std::to_string(encoding);
+    }
+
+    std::string Event(const std::string& style, const std::string& text, const std::string& kind = "Dialogue")
+    {
+        return kind + ": 0,0:00:01.00,0:00:02.00," + style + ",,0,0,0,," + text;
+    }
+
+    // "Кот" and "Имя" in Windows-1251, "café" in Windows-1252, "αβγ" in Windows-1253
+    const std::string kot1251 = "\xCA\xEE\xF2", kotUtf8 = "\xD0\x9A\xD0\xBE\xD1\x82";
+    const std::string kot1252Utf8 = "\xC3\x8A\xC3\xAE\xC3\xB2"; // the same bytes read as Windows-1252
+    const std::string imya1251 = "\xC8\xEC\xFF", imyaUtf8 = "\xD0\x98\xD0\xBC\xD1\x8F";
+    const std::string cafe1252 = "caf\xE9", cafeUtf8 = "caf\xC3\xA9";
+    const std::string greek1253 = "\xE1\xE2\xE3", greekUtf8 = "\xCE\xB1\xCE\xB2\xCE\xB3";
 }
 
 TEST(LibassDecode, Utf8IsKept)
 {
-    EXPECT_EQ(Decode(textUtf8, 0), textUtf8);
-    EXPECT_EQ(Decode(textUtf8, 1251), textUtf8) << "valid UTF-8 wins over the style's charset";
-    EXPECT_EQ(Decode(bomUtf8 + textUtf8, 1251), bomUtf8 + textUtf8) << "the BOM stays, libass skips it";
-    EXPECT_EQ(Decode("", 1251), "");
+    EXPECT_EQ(Decode(textUtf8, DEFAULT_CHARSET), textUtf8);
+    EXPECT_EQ(Decode(textUtf8, RUSSIAN_CHARSET), textUtf8) << "valid UTF-8 wins over the style's charset";
+    EXPECT_EQ(Decode(bomUtf8 + textUtf8, RUSSIAN_CHARSET), bomUtf8 + textUtf8) << "the BOM stays, libass skips it";
+    EXPECT_EQ(Decode("", RUSSIAN_CHARSET), "");
 }
 
 TEST(LibassDecode, Utf16WithBom)
 {
     std::string le = Bytes({ 0xFF, 0xFE, 'A', 0, 0x1A, 0x04, 0x3D, 0xD8, 0x00, 0xDE });
     std::string be = Bytes({ 0xFE, 0xFF, 0, 'A', 0x04, 0x1A, 0xD8, 0x3D, 0xDE, 0x00 });
-    EXPECT_EQ(Decode(le, 0), bomUtf8 + textUtf8);
-    EXPECT_EQ(Decode(be, 1251), bomUtf8 + textUtf8);
+    EXPECT_EQ(Decode(le, DEFAULT_CHARSET), bomUtf8 + textUtf8);
+    EXPECT_EQ(Decode(be, RUSSIAN_CHARSET), bomUtf8 + textUtf8);
 }
 
 TEST(LibassDecode, Utf32WithBom)
 {
     std::string le = Bytes({ 0xFF, 0xFE, 0, 0, 'A', 0, 0, 0, 0x1A, 0x04, 0, 0, 0x00, 0xF6, 0x01, 0 });
     std::string be = Bytes({ 0, 0, 0xFE, 0xFF, 0, 0, 0, 'A', 0, 0, 0x04, 0x1A, 0, 0x01, 0xF6, 0x00 });
-    EXPECT_EQ(Decode(le, 0), bomUtf8 + textUtf8);
-    EXPECT_EQ(Decode(be, 1251), bomUtf8 + textUtf8);
+    EXPECT_EQ(Decode(le, DEFAULT_CHARSET), bomUtf8 + textUtf8);
+    EXPECT_EQ(Decode(be, RUSSIAN_CHARSET), bomUtf8 + textUtf8);
 }
 
 TEST(LibassDecode, InvalidUnicodeFailsTheLoad)
@@ -111,13 +157,78 @@ TEST(LibassDecode, InvalidUnicodeFailsTheLoad)
     EXPECT_TRUE(Rejects(Bytes({ 0, 0, 0xFE, 0xFF, 0, 0x11, 0, 0 }))) << "UTF-32 above U+10FFFF";
 }
 
-TEST(LibassDecode, InvalidUtf8UsesTheStyleCodePage)
+TEST(LibassDecode, InvalidUtf8UsesTheUserCharset)
 {
-    // "Кот" in Windows-1251 is not valid UTF-8
-    std::string cp1251 = "\xCA\xEE\xF2";
-    EXPECT_EQ(Decode(cp1251, 1251), "\xD0\x9A\xD0\xBE\xD1\x82");
-    EXPECT_EQ(Decode(cp1251, 0), AcpToUtf8(cp1251)) << "code page 0 converts from the system code page";
-    EXPECT_NE(Decode(cp1251, 0), cp1251) << "invalid UTF-8 never reaches libass";
+    // a line that names no style converts with the user's charset
+    EXPECT_EQ(Decode(kot1251, RUSSIAN_CHARSET), kotUtf8);
+    EXPECT_EQ(Decode(kot1251, DEFAULT_CHARSET), AcpToUtf8(kot1251)) << "DEFAULT_CHARSET converts from the system code page";
+    EXPECT_EQ(Decode(kot1251, ANSI_CHARSET), AcpToUtf8(kot1251)) << "ANSI_CHARSET overrides nothing, so DEFAULT_CHARSET applies";
+    EXPECT_NE(Decode(kot1251, DEFAULT_CHARSET), kot1251) << "invalid UTF-8 never reaches libass";
+}
+
+TEST(LibassDecode, AnsiEventsUseTheirStyleCharset)
+{
+    std::string file = Lines({ "[V4+ Styles]", styleFormat, Style("Cyr", RUSSIAN_CHARSET), Style("Lat", ANSI_CHARSET), "",
+                               "[Events]", eventFormat, Event("Cyr", kot1251), Event("Lat", cafe1252), Event("*Cyr", kot1251, "Comment"), Event("cyr", kot1251) });
+    // a leading '*' is dropped from the name as STS drops it; "cyr" is not
+    // "Cyr", so it takes the Default style, here Windows-1252
+    EXPECT_EQ(Decode(file, ANSI_CHARSET, { { "Cyr", RUSSIAN_CHARSET }, { "Lat", ANSI_CHARSET }, { "Default", ANSI_CHARSET } }),
+              Lines({ "[V4+ Styles]", styleFormat, Style("Cyr", RUSSIAN_CHARSET), Style("Lat", ANSI_CHARSET), "",
+                      "[Events]", eventFormat, Event("Cyr", kotUtf8), Event("Lat", cafeUtf8), Event("*Cyr", kotUtf8, "Comment"), Event("cyr", kot1252Utf8) }));
+}
+
+TEST(LibassDecode, AnsiStyleNamesUseTheirOwnCharset)
+{
+    // a Style line converts with its own Encoding and so does an event that
+    // names it, so libass still matches the two
+    std::string file = Lines({ "[V4+ Styles]", styleFormat, Style(imya1251, RUSSIAN_CHARSET), Style("Default", ANSI_CHARSET), "",
+                               "[Events]", eventFormat, Event(imya1251, kot1251), Event("Default", cafe1252) });
+    Styles styles = { { imya1251, RUSSIAN_CHARSET }, { "Default", ANSI_CHARSET } };
+    EXPECT_EQ(Decode(file, ANSI_CHARSET, styles),
+              Lines({ "[V4+ Styles]", styleFormat, Style(imyaUtf8, RUSSIAN_CHARSET), Style("Default", ANSI_CHARSET), "",
+                      "[Events]", eventFormat, Event(imyaUtf8, kotUtf8), Event("Default", cafeUtf8) }));
+
+    CStringW path = testutil::WriteTemp(L"libass-decode-style-names.ass", file.data(), file.size());
+    ASS_Library* lib = ass_library_init();
+    ASS_Track* track = ReadAssFile(lib, path, ANSI_CHARSET, [&](const CStringW& name) {
+        std::string raw;
+        for (int i = 0; i < name.GetLength(); i++) {
+            raw.push_back((char)name[i]);
+        }
+        auto it = styles.find(raw);
+        return it != styles.end() ? it->second : DEFAULT_CHARSET;
+    });
+    ASSERT_NE(track, nullptr);
+    ASSERT_EQ(track->n_events, 2);
+    EXPECT_STREQ(track->styles[track->events[0].Style].Name, imyaUtf8.c_str());
+    EXPECT_STREQ(track->events[0].Text, kotUtf8.c_str());
+    EXPECT_STREQ(track->events[1].Text, cafeUtf8.c_str());
+    ass_free_track(track);
+    ass_library_done(lib);
+}
+
+TEST(LibassDecode, UserCharsetOverridesAnsiAndDefaultStyles)
+{
+    std::string file = Lines({ Event("Ansi", kot1251), Event("Dflt", kot1251), Event("Greek", greek1253) });
+    Styles styles = { { "Ansi", ANSI_CHARSET }, { "Dflt", DEFAULT_CHARSET }, { "Greek", GREEK_CHARSET } };
+    EXPECT_EQ(Decode(file, RUSSIAN_CHARSET, styles),
+              Lines({ Event("Ansi", kotUtf8), Event("Dflt", kotUtf8), Event("Greek", greekUtf8) }))
+        << "0 and 1 take the user's charset, a specific one stays";
+    EXPECT_EQ(Decode(file, ANSI_CHARSET, styles),
+              Lines({ Event("Ansi", kot1252Utf8), Event("Dflt", AcpToUtf8(kot1251)), Event("Greek", greekUtf8) }))
+        << "a user charset of 0 overrides nothing";
+}
+
+TEST(LibassDecode, FeSwitchesCharsetInsideTheText)
+{
+    Styles styles = { { "Lat", ANSI_CHARSET } };
+    EXPECT_EQ(Decode(Lines({ Event("Lat", cafe1252 + " {\\fe204}" + kot1251 + "{\\fe}" + cafe1252) }), ANSI_CHARSET, styles),
+              Lines({ Event("Lat", cafeUtf8 + " {\\fe204}" + kotUtf8 + "{\\fe}" + cafeUtf8) }));
+
+    // the text is the last field of the [Events] Format, commas and all
+    std::string shortFormat = "Format: Layer, Start, End, Style, Text";
+    EXPECT_EQ(Decode(Lines({ "[Events]", shortFormat, "Dialogue: 0,0:00:01.00,0:00:02.00,Lat,a, {\\fe204}" + kot1251 }), ANSI_CHARSET, styles),
+              Lines({ "[Events]", shortFormat, "Dialogue: 0,0:00:01.00,0:00:02.00,Lat,a, {\\fe204}" + kotUtf8 }));
 }
 
 namespace
@@ -139,6 +250,12 @@ namespace
         s.Format(CStringW(assFile), firstLine);
         return std::wstring(s);
     }
+
+    // the Default style of assFile, Encoding 1
+    int DefaultStyle(const CStringW&)
+    {
+        return DEFAULT_CHARSET;
+    }
 }
 
 TEST(LibassDecode, ReadsAUtf16FilePastA1AByte)
@@ -150,9 +267,7 @@ TEST(LibassDecode, ReadsAUtf16FilePastA1AByte)
     ASSERT_EQ(testutil::ReadAll(path)[text.find(kot) * 2], 0x1A);
 
     ASS_Library* lib = ass_library_init();
-    STSStyle style;
-    style.charSet = DEFAULT_CHARSET;
-    ASS_Track* track = ReadAssFile(lib, path, style);
+    ASS_Track* track = ReadAssFile(lib, path, DEFAULT_CHARSET, DefaultStyle);
     ASSERT_NE(track, nullptr);
     ASSERT_EQ(track->n_events, 2);
     EXPECT_STREQ(track->events[0].Text, "\xD0\x9A\xD0\xBE\xD1\x82");
@@ -168,9 +283,7 @@ TEST(LibassDecode, ReadsACodePageFile)
     CStringW path = testutil::WriteTemp(L"libass-decode-cp1251.ass", (LPCSTR)bytes, bytes.GetLength());
 
     ASS_Library* lib = ass_library_init();
-    STSStyle style;
-    style.charSet = RUSSIAN_CHARSET;
-    ASS_Track* track = ReadAssFile(lib, path, style);
+    ASS_Track* track = ReadAssFile(lib, path, RUSSIAN_CHARSET, DefaultStyle);
     ASSERT_NE(track, nullptr);
     ASSERT_EQ(track->n_events, 2);
     EXPECT_STREQ(track->events[0].Text, "\xD0\x9A\xD0\xBE\xD1\x82");
@@ -182,24 +295,22 @@ TEST(LibassDecode, ReadsACodePageFile)
     utf16[utf16.find(L"bad")] = 0xD800;
     CStringW bad = testutil::WriteTemp(L"libass-decode-bad.ass", utf16.data(), utf16.size() * sizeof(wchar_t));
     lib = ass_library_init();
-    EXPECT_EQ(ReadAssFile(lib, bad, style), nullptr) << "invalid UTF-16 fails the load";
+    EXPECT_EQ(ReadAssFile(lib, bad, RUSSIAN_CHARSET, DefaultStyle), nullptr) << "invalid UTF-16 fails the load";
     ass_library_done(lib);
 }
 
 TEST(LibassDecode, DefaultCharsetReadsFromTheSystemCodePage)
 {
-    // DEFAULT_CHARSET is the default style's charset unless the user picks
-    // one, and CharSetToCodePage turns it into 0 (CP_ACP). An even number of
-    // bytes, so a DBCS system code page cannot pair the last one with '\r'.
+    // DEFAULT_CHARSET is the user's charset unless they pick one, and
+    // CharSetToCodePage turns it into 0 (CP_ACP). An even number of bytes, so
+    // a DBCS system code page cannot pair the last one with '\r'.
     const std::string text = "\xCA\xEE\xF2\xE5";
     CStringA bytes;
     bytes.Format(assFile, text.c_str());
     CStringW path = testutil::WriteTemp(L"libass-decode-acp.ass", (LPCSTR)bytes, bytes.GetLength());
 
     ASS_Library* lib = ass_library_init();
-    STSStyle style;
-    style.charSet = DEFAULT_CHARSET;
-    ASS_Track* track = ReadAssFile(lib, path, style);
+    ASS_Track* track = ReadAssFile(lib, path, DEFAULT_CHARSET, DefaultStyle);
     ASSERT_NE(track, nullptr);
     ASSERT_EQ(track->n_events, 2);
     EXPECT_EQ(std::string(track->events[0].Text), AcpToUtf8(text));
