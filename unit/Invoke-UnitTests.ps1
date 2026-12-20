@@ -17,14 +17,14 @@
     A first build compiles the libass chain (freetype, harfbuzz, fribidi...)
     and takes minutes; after that only what changed is rebuilt.
 
-    Needs seven of the repository's submodules, which -InitSubmodules fetches
+    Needs six of the repository's submodules, which -InitSubmodules fetches
     (the libass chain, plus tinyxml2 for DSUtil and stb for SubPic):
       src/thirdparty/libass/libass      src/thirdparty/freetype2/freetype2
       src/thirdparty/fribidi/fribidi    src/thirdparty/harfbuzz/harfbuzz
-      src/thirdparty/libunibreak/libunibreak
       src/thirdparty/tinyxml2/library   src/thirdparty/stb
     A branch from before the libiconv removal (#4257) also needs
-    src/thirdparty/libiconv/libiconv-for-Windows.
+    src/thirdparty/libiconv/libiconv-for-Windows, and one from before the
+    libunibreak removal also needs src/thirdparty/libunibreak/libunibreak.
     and nasm.exe on PATH (libass assembles its x86 kernels with it), as the
     player's own build does. GoogleTest is this repository's own submodule,
     unit/googletest, fetched the same way.
@@ -85,13 +85,16 @@ $Submodules = @(
     'src/thirdparty/freetype2/freetype2'
     'src/thirdparty/fribidi/fribidi'
     'src/thirdparty/harfbuzz/harfbuzz'
-    'src/thirdparty/libunibreak/libunibreak'
     'src/thirdparty/tinyxml2/library'
     'src/thirdparty/stb'
 )
 # only branches older than the libiconv removal (#4257) still have it
 if (Test-Path (Join-Path $RepoRoot 'src\thirdparty\libiconv\libiconv.vcxproj')) {
     $Submodules += 'src/thirdparty/libiconv/libiconv-for-Windows'
+}
+# likewise libunibreak, which libass never used in the player
+if (Test-Path (Join-Path $RepoRoot 'src\thirdparty\libunibreak\libunibreak.vcxproj')) {
+    $Submodules += 'src/thirdparty/libunibreak/libunibreak'
 }
 
 function Find-MSBuild {

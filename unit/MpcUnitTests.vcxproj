@@ -20,7 +20,7 @@
          projects inherit it and their libs land where a solution build
          puts them (bin\lib\<cfg>_x64). -->
     <SolutionDir Condition="'$(SolutionDir)'=='' Or '$(SolutionDir)'=='*Undefined*'">$([System.IO.Path]::GetFullPath('$(MSBuildThisFileDirectory)..\..\'))</SolutionDir>
-    <!-- libass.vcxproj merges freetype2/fribidi/harfbuzz/zlib/unibreak
+    <!-- libass.vcxproj merges freetype2/fribidi/harfbuzz/zlib
          into its lib but names them only as solution-level dependencies.
          Without the solution the order has to come from here: references
          build one at a time, in the order listed below. -->
@@ -180,7 +180,8 @@
       <Project>{9db795b7-e8bd-4846-82a5-c6d2577b1aaf}</Project>
       <LinkLibraryDependencies>false</LinkLibraryDependencies>
     </ProjectReference>
-    <ProjectReference Include="..\..\src\thirdparty\libunibreak\libunibreak.vcxproj">
+    <!-- only branches older than the libunibreak removal still have it -->
+    <ProjectReference Include="..\..\src\thirdparty\libunibreak\libunibreak.vcxproj" Condition="Exists('..\..\src\thirdparty\libunibreak\libunibreak.vcxproj')">
       <Project>{51abbf2b-fb42-4d88-ab50-3ce956014b5c}</Project>
       <LinkLibraryDependencies>false</LinkLibraryDependencies>
     </ProjectReference>
