@@ -6,3 +6,9 @@ suites/playback/media/
 suites/osd/media/
 suites/mouse/combocase/bin/
 suites/mouse/media/
+suites/win7-wmv/obj/
+suites/win7-wmv/out/
+suites/win7-wmv/*.dll
+suites/win7-wmv/*.exe
+suites/win7-wmv/*.wmv
+suites/win7-wmv/dlls/
