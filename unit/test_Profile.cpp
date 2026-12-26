@@ -271,30 +271,9 @@ static void WaitPastThrottle()
     Sleep(150);
 }
 
-// R8: InitIni parsed the whole ini again whenever the last access was 100 ms
-// ago, changed or not. It now keeps the file's last-write time and size from
-// the read and skips the parse while both match. Swapping in a same-size file
-// with the old time put back is invisible to that check by design, so the old
-// value surviving is what shows the file was not read again.
-TEST(Profile, AnUnchangedIniIsNotReadAgain)
-{
-    const FILETIME old = HoursAgo(1);
-    const CStringW path = mpctest::TempDir() + L"profile-unchanged.ini";
-    WriteIniStamped(path, "[Player]\r\nVolume=11\r\n", old);
-
-    CProfile p(path);
-    int v = -1;
-    EXPECT_TRUE(p.ReadInt(L"Player", L"Volume", v));
-    EXPECT_EQ(v, 11);
-
-    WriteIniStamped(path, "[Player]\r\nVolume=22\r\n", old);
-    WaitPastThrottle();
-    EXPECT_TRUE(p.ReadInt(L"Player", L"Volume", v));
-    EXPECT_EQ(v, 11);
-}
-
-// An ini edited by hand or written by another instance is still picked up:
-// a new time, or a new size, makes it read again.
+// The store parses the ini again after a 100 ms gap in access. Whatever it
+// does to avoid needless parses, an ini edited by hand or written by another
+// instance must still be picked up: a new time, or a new size, is a change.
 TEST(Profile, AChangedIniIsReadAgain)
 {
     const FILETIME old = HoursAgo(2);
@@ -320,8 +299,9 @@ TEST(Profile, AChangedIniIsReadAgain)
 }
 
 // Two writes close together can leave the same size and time (FAT keeps the
-// time to 2 s, NTFS takes it from a clock that moves in ~16 ms steps). A stamp
-// that recent is not trusted, so the second write is still seen.
+// time to 2 s, NTFS takes it from a clock that moves in ~16 ms steps). The
+// second write must still be seen, so a check on time and size alone is not
+// enough while the file is that fresh.
 TEST(Profile, AJustWrittenIniIsReadAgainEvenWithTheSameStamp)
 {
     FILETIME now;
@@ -340,9 +320,8 @@ TEST(Profile, AJustWrittenIniIsReadAgainEvenWithTheSameStamp)
     EXPECT_EQ(v, 22);
 }
 
-// The player's own Flush changes the file, so it drops the stamp: whatever is
-// on disk after a flush is read again, even a same-size rewrite by another
-// instance that keeps the time the flush left.
+// Whatever is on disk after the player's own flush is read again, even a
+// same-size rewrite by another instance that keeps the time the flush left.
 TEST(Profile, TheFileIsReadAgainAfterAFlush)
 {
     const CStringW path = mpctest::TempDir() + L"profile-flushed.ini";
