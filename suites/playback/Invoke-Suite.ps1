@@ -170,6 +170,7 @@ try {
     Copy-Item -ToSession $session $zip 'C:\mpc-test\player.zip' -Force
     Copy-Item -ToSession $session (Join-Path $PSScriptRoot 'Run-PlayerCase.guest.ps1') 'C:\mpc-test\' -Force
     Copy-Item -ToSession $session (Join-Path $PSScriptRoot 'Run-ApiCase.guest.ps1') 'C:\mpc-test\' -Force
+    Copy-Item -ToSession $session (Join-Path $PSScriptRoot 'Serve-BrokenStream.guest.ps1') 'C:\mpc-test\' -Force
     Get-ChildItem $media -File | Where-Object { $_.Extension -in '.mkv', '.mp4', '.ass', '.wav', '.png', '.flac', '.rar', '.dsm', '.mp3', '.m4a' } | ForEach-Object { Copy-Item -ToSession $session $_.FullName 'C:\mpc-test\media\' -Force }
     $haveDvd = Test-Path (Join-Path $SampleDvd 'VIDEO_TS\VIDEO_TS.IFO')
     if ($haveDvd) {
@@ -3092,6 +3093,96 @@ try {
             if ($smtcSkip -and -not $smtcProblems) { $skipped++; Note Yellow "skipped album-in-media-overlay: $smtcSkip" }
             else { Complete-Case 'album-in-media-overlay' $smtcProblems }
         }
+    }
+
+    # 79. An http stream whose connection breaks (LAVFilters lav-http-reconnect). Serve-BrokenStream.guest.ps1 plays
+    #    the station on the guest: it sends 6 s of a 400 Hz mp3, resets the connection, and gives the next request
+    #    900 Hz, so the sound says whether the player asked again.
+    #    LAV sets ffmpeg's "reconnect", which does not cover a stream that cannot be seeked. The fix also sets
+    #    "reconnect_streamed", but only for mp3, aac and mpegts of unknown size: such a reconnect starts over at the
+    #    first byte, which is right for a station and would replay a finite file.
+    #      http-live-stream-reconnects        no Content-Length: 400 Hz, then 900 Hz. Unfixed: ends after 400 Hz
+    #      http-cut-file-does-not-replay      with a Content-Length: 400 Hz and nothing else. Passes unfixed too;
+    #                                         it is the guard on the fix's condition
+    #      http-close-during-reconnect        the second request is never answered: a close sent while the player
+    #                                         waits for it must not wait out LAV's 20 s read timeout
+    #    UseYDL=0 keeps the player from handing the URL to yt-dlp.
+    $streamPort = 18080
+    $streamCutSec = 6
+    function Invoke-BrokenStreamCase {
+        param([string] $Name, [string] $Mode, [string] $Switches, [double] $CloseAtSec = 0)
+        $rate = $clips.clips.'stream-a.mp3'.bytesPerSec
+        $server = Invoke-Command -Session $session -ArgumentList $Mode, $streamPort, ($streamCutSec * $rate), $rate {
+            param($mode, $port, $cut, $rate)
+            $log = 'C:\mpc-test\out\broken-stream.log'
+            if (Test-Path $log) { [IO.File]::Delete($log) }
+            $p = Start-Process powershell.exe -WindowStyle Hidden -PassThru -ArgumentList ("-NoProfile -ExecutionPolicy Bypass " +
+                "-File C:\mpc-test\Serve-BrokenStream.guest.ps1 -Mode $mode -Port $port -First C:\mpc-test\media\stream-a.mp3 " +
+                "-Second C:\mpc-test\media\stream-b.mp3 -CutBytes $cut -BytesPerSec $rate -Log $log")
+            $deadline = (Get-Date).AddSeconds(20)
+            while (-not (Test-Path $log) -and -not $p.HasExited -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 200 }
+            [pscustomobject]@{ Id = $p.Id; Ready = (Test-Path $log) }
+        }
+        $lines = @()
+        try {
+            if (-not $server.Ready) { throw "case ${Name}: the stream server did not start listening on port $streamPort" }
+            $c = Invoke-PlayerCase -Name $Name -Clip '' -Switches "`"http://127.0.0.1:$streamPort/stream.mp3`" $Switches" `
+                -Settings @{ UseYDL = 0 } -CloseAtSec $CloseAtSec
+        } finally {
+            $lines = @(Invoke-Command -Session $session -ArgumentList $server.Id {
+                param($id)
+                Stop-Process -Id $id -Force -ErrorAction SilentlyContinue
+                Wait-Process -Id $id -Timeout 5 -ErrorAction SilentlyContinue
+                if (Test-Path 'C:\mpc-test\out\broken-stream.log') { [IO.File]::ReadAllLines('C:\mpc-test\out\broken-stream.log') }
+            })
+        }
+        Set-Content (Join-Path $OutDir "$Name.server.log") $lines
+        $log = @($lines | Where-Object { $_ } | ForEach-Object { $_ | ConvertFrom-Json })
+        # The tones of every capture in the order they sounded, one per 0.25 s window, silence left out.
+        $heard = @(foreach ($w in $c.Wavs) { & (Join-Path $PSScriptRoot 'Get-ToneTimeline.ps1') -Wav $w | Where-Object { $_.hz -gt 0 } | ForEach-Object { $_.hz } })
+        $first = @($heard | Where-Object { $_ -eq $clips.clips.'stream-a.mp3'.hz }).Count / 4.0
+        $second = @($heard | Where-Object { $_ -eq $clips.clips.'stream-b.mp3'.hz }).Count / 4.0
+        Note Gray ("      server: {0}; heard {1} s before the break and {2} s of the second answer" -f (($log | ForEach-Object { $_.what }) -join ', '), $first, $second)
+        [pscustomobject]@{
+            Run = $c.Run; Log = $log; Heard = $heard; First = $first; Second = $second
+            # Without the reset nothing broke, and the case says nothing about the player.
+            Problems = @((Get-ProcessProblem $c.Run), $(if (-not @($log | Where-Object { $_.what -eq 'reset' }).Count) { 'the server never got to reset the stream, so the case proves nothing' }))
+        }
+    }
+
+    if (Test-CaseSelected 'http-live-stream-reconnects') {
+        $s = Invoke-BrokenStreamCase -Name 'http-live-stream-reconnects' -Mode live -Switches '/play /close'
+        $problems = $s.Problems
+        if ($s.First -lt 4.5 -or $s.First -gt 7) { $problems += "$($s.First) s sounded from before the break, expected about $streamCutSec" }
+        if ($s.Second -lt 4.5) { $problems += "$($s.Second) s sounded from after the break, expected about $($clips.clips.'stream-b.mp3'.seconds): the player did not reconnect and play on" }
+        elseif ([array]::LastIndexOf($s.Heard, [int] $clips.clips.'stream-a.mp3'.hz) -gt [array]::IndexOf($s.Heard, [int] $clips.clips.'stream-b.mp3'.hz)) { $problems += 'the first tone sounded again after the second' }
+        Complete-Case 'http-live-stream-reconnects' $problems
+    }
+
+    if (Test-CaseSelected 'http-cut-file-does-not-replay') {
+        $s = Invoke-BrokenStreamCase -Name 'http-cut-file-does-not-replay' -Mode sized -Switches '/play /close'
+        $problems = $s.Problems
+        if ($s.First -lt 4.5 -or $s.First -gt 7) { $problems += "$($s.First) s sounded from before the break, expected about $streamCutSec" }
+        if ($s.Second -gt 0.5) { $problems += "$($s.Second) s sounded from a second request: the player started the file over from its first byte" }
+        Complete-Case 'http-cut-file-does-not-replay' $problems
+    }
+
+    # The reset comes about 4 s after the player connects (3 s of the 6 are sent at once), and the read that then hangs
+    # gives up some 20 s later, so 12 s is well inside the wait even for a player that is slow to start.
+    if (Test-CaseSelected 'http-close-during-reconnect') {
+        $s = Invoke-BrokenStreamCase -Name 'http-close-during-reconnect' -Mode hang -Switches '/play' -CloseAtSec 12
+        $problems = $s.Problems
+        $hanging = @($s.Log | Where-Object { $_.what -eq 'hanging' })
+        if (-not $hanging.Count) { $problems += 'the player never asked again after the break, so there was no reconnect to close during' }
+        else {
+            $closed = [datetime] $s.Run.closedAt
+            $gone = @($s.Log | Where-Object { $_.what -eq 'client-gone' })
+            if ([datetime] $hanging[0].at -gt $closed) { $problems += 'the player asked again only after the close was sent, so the case proves nothing' }
+            # A second of slack: closedAt is written just after the close is posted.
+            elseif ($gone.Count -and [datetime] $gone[0].at -lt $closed.AddSeconds(-1)) { $problems += 'the player gave up on the reconnect before the close was sent, so the case proves nothing' }
+            if ($null -ne $s.Run.closeToExitSec -and $s.Run.closeToExitSec -gt 5) { $problems += "the player took $($s.Run.closeToExitSec) s to exit after the close, expected under 5" }
+        }
+        Complete-Case 'http-close-during-reconnect' $problems
     }
 }
 finally {

@@ -369,6 +369,18 @@ foreach ($ext in 'mp3', 'flac', 'm4a') {
 }
 Invoke-FFmpeg (Join-Path $OutDir 'noalbum.mp3') (@('-f', 'lavfi', '-i', (Tone 440 10), '-map_metadata', '-1', '-fflags', '+bitexact') + $albumTags)
 
+# --- stream-a.mp3, stream-b.mp3: what the broken HTTP server hands out -------
+# 12 s of 400 Hz and 6 s of 900 Hz, tones Get-ToneTimeline.ps1 tells apart.
+# Constant 128 kbit/s, so 16000 bytes are one second, and no ID3 or Xing header:
+# the bytes are bare frames, as a radio station sends them.
+foreach ($s in @(@{ Name = 'stream-a.mp3'; Hz = 400; Seconds = 12 }, @{ Name = 'stream-b.mp3'; Hz = 900; Seconds = 6 })) {
+    Invoke-FFmpeg (Join-Path $OutDir $s.Name) @(
+        '-f', 'lavfi', '-i', (Tone $s.Hz $s.Seconds),
+        '-af', 'aformat=channel_layouts=stereo,volume=0.5',
+        '-c:a', 'libmp3lame', '-b:a', '128k', '-write_xing', '0', '-id3v2_version', '0', '-map_metadata', '-1'
+    )
+}
+
 # --- subshift.mkv: long.mkv with an SRT track holding a cue every second ----
 # (default) and the cyan band ASS as track 2. "Next subtitle" on the SRT track
 # leaves an index into the Subresync bar's list; with RenderSSAUsingLibass=1
@@ -578,6 +590,8 @@ $clips = [ordered]@{
         'album.flac'  = [ordered]@{ seconds = 10; tags = [ordered]@{ title = 'Tone Study'; artist = 'Test Ensemble'; album = 'Sine Sessions' } }
         'album.m4a'   = [ordered]@{ seconds = 10; tags = [ordered]@{ title = 'Tone Study'; artist = 'Test Ensemble'; album = 'Sine Sessions' } }
         'noalbum.mp3' = [ordered]@{ seconds = 10; tags = [ordered]@{ title = 'Tone Study'; artist = 'Test Ensemble'; album = '' } }
+        'stream-a.mp3' = [ordered]@{ seconds = 12; bytesPerSec = 16000; hz = 400 }
+        'stream-b.mp3' = [ordered]@{ seconds = 6; bytesPerSec = 16000; hz = 900 }
         'tail.dsm' = [ordered]@{
             audio = @([ordered]@{ track = 1; default = $true; tones = @(440, 880) })
             note  = 'PCM in DSM, two zero bytes after the last packet'

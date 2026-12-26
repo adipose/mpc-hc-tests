@@ -19,6 +19,10 @@ Run-ApiCase.guest.ps1     target side for the /slave API cases: host a window
                           the player connects back to, send it WM_COPYDATA
                           commands at given times (as src/MPCTestAPI does),
                           record every reply in order, close with CMD_CLOSEAPP
+Serve-BrokenStream.guest.ps1
+                          target side for the http-* cases: an HTTP server that
+                          resets the connection part-way through an mp3, and
+                          answers the next request with another tone or not at all
 ```
 
 ## How a case works
@@ -185,6 +189,9 @@ centre the box there. The band cases only ask which colour is present.
 | `info-bar-tooltips-removed-on-close` | a four-file playlist with the statistics and information bars shown, skipped to the next file three times: no tooltip of the player's process (`TTM_GETTOOLCOUNT`) holds more tools after the skips than after the first open, give or take one (unfixed: the statistics bar's tooltip gains one tool per line on every open, because `RemoveAllLines` never removed them) | patch874 |
 | `album-in-info-bar` | `album.mp3`, `album.flac` and `album.m4a` (ID3v2 TALB, FLAC ALBUM, MP4 alb) with the information bar shown: an Album line saying `Sine Sessions` right after Author; `noalbum.mp3` (title and artist only) has Author and no Album line (unfixed develop 760caa2541: no Album line for any of them) | #4497 (patch879) |
 | `album-in-media-overlay` | the same four runs with `UseSMTC=1`: the player's session in Windows' media overlay (`GlobalSystemMediaTransportControlsSessionManager`, read in the console session) has AlbumTitle `Sine Sessions` for the tagged clips and empty for `noalbum.mp3` (unfixed: empty for all). Skipped, with the reason, when the session manager cannot be read or holds no session for the player | #4497 (patch879) |
+| `http-live-stream-reconnects` | an mp3 stream with no Content-Length, reset by the server after 6 s: its 400 Hz is followed by the 900 Hz the server gives the next request, and `/play /close` exits 0 (unfixed LAV a2153463: only the 400 Hz, no second request) | LAVFilters `lav-http-reconnect` |
+| `http-cut-file-does-not-replay` | the same break in an mp3 sent with its Content-Length: the 400 Hz and nothing after it. Passes unfixed too; it fails if reconnecting is ever allowed for finite files, which would start over | LAVFilters `lav-http-reconnect` |
+| `http-close-during-reconnect` | after the break the server accepts the next request and never answers: a close at 12 s ends the player within 5 s, not after LAV's 20 s read timeout (0.2 s, measured; unfixed LAV a2153463 fails because there is no second request) | LAVFilters `lav-http-reconnect` |
 
 `-Case <pattern>` runs only the cases whose name matches (one pattern per
 argument, `-like` wildcards), e.g. `-Case default-audio-track` or
