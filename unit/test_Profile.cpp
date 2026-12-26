@@ -244,6 +244,130 @@ TEST(Profile, SectionTreeCopiesSectionsUnderAValuelessParent)
     EXPECT_FALSE(r.HasEntry(L"Internal Filters2", L"X"));
 }
 
+// Write the ini and give it a chosen last-write time, the way a backup tool or
+// a copy that keeps times would leave it.
+static void WriteIniStamped(const CStringW& path, const std::string& text, const FILETIME& time)
+{
+    HANDLE h = CreateFileW(path, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    ASSERT_NE(h, INVALID_HANDLE_VALUE);
+    DWORD written = 0;
+    WriteFile(h, text.data(), (DWORD)text.size(), &written, nullptr);
+    SetFileTime(h, nullptr, nullptr, &time);
+    CloseHandle(h);
+}
+
+static FILETIME HoursAgo(int hours)
+{
+    FILETIME ft;
+    GetSystemTimeAsFileTime(&ft);
+    ULARGE_INTEGER t = { ft.dwLowDateTime, ft.dwHighDateTime };
+    t.QuadPart -= ULONGLONG(hours) * 3600 * 10000000ull;
+    return { t.LowPart, t.HighPart };
+}
+
+// The store skips its 100 ms read throttle after this
+static void WaitPastThrottle()
+{
+    Sleep(150);
+}
+
+// R8: InitIni parsed the whole ini again whenever the last access was 100 ms
+// ago, changed or not. It now keeps the file's last-write time and size from
+// the read and skips the parse while both match. Swapping in a same-size file
+// with the old time put back is invisible to that check by design, so the old
+// value surviving is what shows the file was not read again.
+TEST(Profile, AnUnchangedIniIsNotReadAgain)
+{
+    const FILETIME old = HoursAgo(1);
+    const CStringW path = mpctest::TempDir() + L"profile-unchanged.ini";
+    WriteIniStamped(path, "[Player]\r\nVolume=11\r\n", old);
+
+    CProfile p(path);
+    int v = -1;
+    EXPECT_TRUE(p.ReadInt(L"Player", L"Volume", v));
+    EXPECT_EQ(v, 11);
+
+    WriteIniStamped(path, "[Player]\r\nVolume=22\r\n", old);
+    WaitPastThrottle();
+    EXPECT_TRUE(p.ReadInt(L"Player", L"Volume", v));
+    EXPECT_EQ(v, 11);
+}
+
+// An ini edited by hand or written by another instance is still picked up:
+// a new time, or a new size, makes it read again.
+TEST(Profile, AChangedIniIsReadAgain)
+{
+    const FILETIME old = HoursAgo(2);
+    const CStringW path = mpctest::TempDir() + L"profile-changed.ini";
+    WriteIniStamped(path, "[Player]\r\nVolume=11\r\n", old);
+
+    CProfile p(path);
+    int v = -1;
+    EXPECT_TRUE(p.ReadInt(L"Player", L"Volume", v));
+    EXPECT_EQ(v, 11);
+
+    // same size, newer (but still settled) time
+    WriteIniStamped(path, "[Player]\r\nVolume=22\r\n", HoursAgo(1));
+    WaitPastThrottle();
+    EXPECT_TRUE(p.ReadInt(L"Player", L"Volume", v));
+    EXPECT_EQ(v, 22);
+
+    // same time as the last read, different size
+    WriteIniStamped(path, "[Player]\r\nVolume=333\r\n", HoursAgo(1));
+    WaitPastThrottle();
+    EXPECT_TRUE(p.ReadInt(L"Player", L"Volume", v));
+    EXPECT_EQ(v, 333);
+}
+
+// Two writes close together can leave the same size and time (FAT keeps the
+// time to 2 s, NTFS takes it from a clock that moves in ~16 ms steps). A stamp
+// that recent is not trusted, so the second write is still seen.
+TEST(Profile, AJustWrittenIniIsReadAgainEvenWithTheSameStamp)
+{
+    FILETIME now;
+    GetSystemTimeAsFileTime(&now);
+    const CStringW path = mpctest::TempDir() + L"profile-recent.ini";
+    WriteIniStamped(path, "[Player]\r\nVolume=11\r\n", now);
+
+    CProfile p(path);
+    int v = -1;
+    EXPECT_TRUE(p.ReadInt(L"Player", L"Volume", v));
+    EXPECT_EQ(v, 11);
+
+    WriteIniStamped(path, "[Player]\r\nVolume=22\r\n", now);
+    WaitPastThrottle();
+    EXPECT_TRUE(p.ReadInt(L"Player", L"Volume", v));
+    EXPECT_EQ(v, 22);
+}
+
+// The player's own Flush changes the file, so it drops the stamp: whatever is
+// on disk after a flush is read again, even a same-size rewrite by another
+// instance that keeps the time the flush left.
+TEST(Profile, TheFileIsReadAgainAfterAFlush)
+{
+    const CStringW path = mpctest::TempDir() + L"profile-flushed.ini";
+    WriteIniStamped(path, "[Player]\r\nVolume=11\r\n", HoursAgo(1));
+
+    CProfile p(path);
+    int v = -1;
+    EXPECT_TRUE(p.ReadInt(L"Player", L"Volume", v));
+    EXPECT_TRUE(p.WriteInt(L"Player", L"Volume", 44));
+    p.Flush(false);
+
+    WIN32_FILE_ATTRIBUTE_DATA fad;
+    ASSERT_TRUE(GetFileAttributesExW(path, GetFileExInfoStandard, &fad));
+    auto bytes = ReadAll(path);
+    std::string text(bytes.begin(), bytes.end());
+    const size_t at = text.find("Volume=44");
+    ASSERT_NE(at, std::string::npos);
+    text[at + 7] = '5'; // Volume=54, same size
+    WriteIniStamped(path, text, fad.ftLastWriteTime);
+
+    WaitPastThrottle();
+    EXPECT_TRUE(p.ReadInt(L"Player", L"Volume", v));
+    EXPECT_EQ(v, 54);
+}
+
 // #4193 (959b6478dd; issue #4182): an ini that could not be read was replaced
 // by an empty one on exit. A failed first read marks the store read-failed,
 // and Flush refuses to overwrite a file it never read for the whole session.
