@@ -17,6 +17,7 @@ param(
     [Parameter(Mandatory)] [string] $Second,
     [Parameter(Mandatory)] [int] $CutBytes,
     [Parameter(Mandatory)] [int] $BytesPerSec,
+    [string] $ContentType = 'audio/mpeg',
     [Parameter(Mandatory)] [string] $Log
 )
 
@@ -44,7 +45,7 @@ function Read-Request {
 
 function Send-Header {
     param([Net.Sockets.Socket] $Socket, [long] $Length = -1)
-    $header = "HTTP/1.1 200 OK`r`nContent-Type: audio/mpeg`r`nCache-Control: no-cache`r`nConnection: close`r`n"
+    $header = "HTTP/1.1 200 OK`r`nContent-Type: $ContentType`r`nCache-Control: no-cache`r`nConnection: close`r`n"
     if ($Length -ge 0) { $header += "Content-Length: $Length`r`n" }
     [void] $Socket.Send([Text.Encoding]::ASCII.GetBytes("$header`r`n"))
 }

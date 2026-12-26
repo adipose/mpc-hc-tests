@@ -380,6 +380,19 @@ foreach ($s in @(@{ Name = 'stream-a.mp3'; Hz = 400; Seconds = 12 }, @{ Name = '
         '-c:a', 'libmp3lame', '-b:a', '128k', '-write_xing', '0', '-id3v2_version', '0', '-map_metadata', '-1'
     )
 }
+# The same two tones in formats that begin with a header, which the server's second answer then repeats
+# in the middle of the stream. -live keeps the length out of the Matroska header.
+$streamFormats = [ordered]@{
+    ogg  = @('-c:a', 'libvorbis', '-b:a', '128k')
+    flac = @('-c:a', 'flac')
+    mka  = @('-c:a', 'libvorbis', '-b:a', '128k', '-f', 'matroska', '-live', '1')
+}
+foreach ($ext in $streamFormats.Keys) {
+    foreach ($s in @(@{ Name = "stream-a.$ext"; Hz = 400; Seconds = 12 }, @{ Name = "stream-b.$ext"; Hz = 900; Seconds = 6 })) {
+        Invoke-FFmpeg (Join-Path $OutDir $s.Name) (@('-f', 'lavfi', '-i', (Tone $s.Hz $s.Seconds),
+            '-af', 'aformat=channel_layouts=stereo,volume=0.5', '-map_metadata', '-1') + $streamFormats[$ext])
+    }
+}
 
 # --- subshift.mkv: long.mkv with an SRT track holding a cue every second ----
 # (default) and the cyan band ASS as track 2. "Next subtitle" on the SRT track
@@ -590,8 +603,8 @@ $clips = [ordered]@{
         'album.flac'  = [ordered]@{ seconds = 10; tags = [ordered]@{ title = 'Tone Study'; artist = 'Test Ensemble'; album = 'Sine Sessions' } }
         'album.m4a'   = [ordered]@{ seconds = 10; tags = [ordered]@{ title = 'Tone Study'; artist = 'Test Ensemble'; album = 'Sine Sessions' } }
         'noalbum.mp3' = [ordered]@{ seconds = 10; tags = [ordered]@{ title = 'Tone Study'; artist = 'Test Ensemble'; album = '' } }
-        'stream-a.mp3' = [ordered]@{ seconds = 12; bytesPerSec = 16000; hz = 400 }
-        'stream-b.mp3' = [ordered]@{ seconds = 6; bytesPerSec = 16000; hz = 900 }
+        'stream-a.mp3' = [ordered]@{ seconds = 12; hz = 400 }
+        'stream-b.mp3' = [ordered]@{ seconds = 6; hz = 900 }
         'tail.dsm' = [ordered]@{
             audio = @([ordered]@{ track = 1; default = $true; tones = @(440, 880) })
             note  = 'PCM in DSM, two zero bytes after the last packet'

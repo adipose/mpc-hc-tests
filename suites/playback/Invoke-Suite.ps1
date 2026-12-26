@@ -171,7 +171,7 @@ try {
     Copy-Item -ToSession $session (Join-Path $PSScriptRoot 'Run-PlayerCase.guest.ps1') 'C:\mpc-test\' -Force
     Copy-Item -ToSession $session (Join-Path $PSScriptRoot 'Run-ApiCase.guest.ps1') 'C:\mpc-test\' -Force
     Copy-Item -ToSession $session (Join-Path $PSScriptRoot 'Serve-BrokenStream.guest.ps1') 'C:\mpc-test\' -Force
-    Get-ChildItem $media -File | Where-Object { $_.Extension -in '.mkv', '.mp4', '.ass', '.wav', '.png', '.flac', '.rar', '.dsm', '.mp3', '.m4a' } | ForEach-Object { Copy-Item -ToSession $session $_.FullName 'C:\mpc-test\media\' -Force }
+    Get-ChildItem $media -File | Where-Object { $_.Extension -in '.mkv', '.mp4', '.ass', '.wav', '.png', '.flac', '.rar', '.dsm', '.mp3', '.m4a', '.ogg', '.mka' } | ForEach-Object { Copy-Item -ToSession $session $_.FullName 'C:\mpc-test\media\' -Force }
     $haveDvd = Test-Path (Join-Path $SampleDvd 'VIDEO_TS\VIDEO_TS.IFO')
     if ($haveDvd) {
         Invoke-Command -Session $session { if (-not (Test-Path 'C:\mpc-test\media\dvd\VIDEO_TS')) { New-Item -ItemType Directory 'C:\mpc-test\media\dvd\VIDEO_TS' | Out-Null } }
@@ -3099,9 +3099,10 @@ try {
     #    the station on the guest: it sends 6 s of a 400 Hz mp3, resets the connection, and gives the next request
     #    900 Hz, so the sound says whether the player asked again.
     #    LAV sets ffmpeg's "reconnect", which does not cover a stream that cannot be seeked. The fix also sets
-    #    "reconnect_streamed", but only for mp3, aac and mpegts of unknown size: such a reconnect starts over at the
+    #    "reconnect_streamed", but only for a stream of unknown size: such a reconnect starts over at the
     #    first byte, which is right for a station and would replay a finite file.
     #      http-live-stream-reconnects        no Content-Length: 400 Hz, then 900 Hz. Unfixed: ends after 400 Hz
+    #      http-live-ogg/flac/mkv-reconnects  the same in formats with a header, which the second answer repeats
     #      http-cut-file-does-not-replay      with a Content-Length: 400 Hz and nothing else. Passes unfixed too;
     #                                         it is the guard on the fix's condition
     #      http-close-during-reconnect        the second request is never answered: a close sent while the player
@@ -3110,15 +3111,16 @@ try {
     $streamPort = 18080
     $streamCutSec = 6
     function Invoke-BrokenStreamCase {
-        param([string] $Name, [string] $Mode, [string] $Switches, [double] $CloseAtSec = 0)
-        $rate = $clips.clips.'stream-a.mp3'.bytesPerSec
-        $server = Invoke-Command -Session $session -ArgumentList $Mode, $streamPort, ($streamCutSec * $rate), $rate {
-            param($mode, $port, $cut, $rate)
+        param([string] $Name, [string] $Mode, [string] $Switches, [double] $CloseAtSec = 0, [string] $Format = 'mp3')
+        $rate = [int] ((Get-Item (Join-Path $media "stream-a.$Format")).Length / $clips.clips.'stream-a.mp3'.seconds)
+        $type = @{ mp3 = 'audio/mpeg'; ogg = 'application/ogg'; flac = 'audio/flac'; mka = 'audio/x-matroska' }[$Format]
+        $server = Invoke-Command -Session $session -ArgumentList $Mode, $streamPort, ($streamCutSec * $rate), $rate, $Format, $type {
+            param($mode, $port, $cut, $rate, $format, $type)
             $log = 'C:\mpc-test\out\broken-stream.log'
             if (Test-Path $log) { [IO.File]::Delete($log) }
             $p = Start-Process powershell.exe -WindowStyle Hidden -PassThru -ArgumentList ("-NoProfile -ExecutionPolicy Bypass " +
-                "-File C:\mpc-test\Serve-BrokenStream.guest.ps1 -Mode $mode -Port $port -First C:\mpc-test\media\stream-a.mp3 " +
-                "-Second C:\mpc-test\media\stream-b.mp3 -CutBytes $cut -BytesPerSec $rate -Log $log")
+                "-File C:\mpc-test\Serve-BrokenStream.guest.ps1 -Mode $mode -Port $port -First C:\mpc-test\media\stream-a.$format " +
+                "-Second C:\mpc-test\media\stream-b.$format -CutBytes $cut -BytesPerSec $rate -ContentType $type -Log $log")
             $deadline = (Get-Date).AddSeconds(20)
             while (-not (Test-Path $log) -and -not $p.HasExited -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 200 }
             [pscustomobject]@{ Id = $p.Id; Ready = (Test-Path $log) }
@@ -3126,7 +3128,7 @@ try {
         $lines = @()
         try {
             if (-not $server.Ready) { throw "case ${Name}: the stream server did not start listening on port $streamPort" }
-            $c = Invoke-PlayerCase -Name $Name -Clip '' -Switches "`"http://127.0.0.1:$streamPort/stream.mp3`" $Switches" `
+            $c = Invoke-PlayerCase -Name $Name -Clip '' -Switches "`"http://127.0.0.1:$streamPort/stream.$Format`" $Switches" `
                 -Settings @{ UseYDL = 0 } -CloseAtSec $CloseAtSec
         } finally {
             $lines = @(Invoke-Command -Session $session -ArgumentList $server.Id {
@@ -3150,13 +3152,14 @@ try {
         }
     }
 
-    if (Test-CaseSelected 'http-live-stream-reconnects') {
-        $s = Invoke-BrokenStreamCase -Name 'http-live-stream-reconnects' -Mode live -Switches '/play /close'
+    foreach ($live in @(@('http-live-stream-reconnects', 'mp3'), @('http-live-ogg-reconnects', 'ogg'), @('http-live-flac-reconnects', 'flac'), @('http-live-mkv-reconnects', 'mka'))) {
+        if (-not (Test-CaseSelected $live[0])) { continue }
+        $s = Invoke-BrokenStreamCase -Name $live[0] -Mode live -Format $live[1] -Switches '/play /close'
         $problems = $s.Problems
         if ($s.First -lt 4.5 -or $s.First -gt 7) { $problems += "$($s.First) s sounded from before the break, expected about $streamCutSec" }
         if ($s.Second -lt 4.5) { $problems += "$($s.Second) s sounded from after the break, expected about $($clips.clips.'stream-b.mp3'.seconds): the player did not reconnect and play on" }
         elseif ([array]::LastIndexOf($s.Heard, [int] $clips.clips.'stream-a.mp3'.hz) -gt [array]::IndexOf($s.Heard, [int] $clips.clips.'stream-b.mp3'.hz)) { $problems += 'the first tone sounded again after the second' }
-        Complete-Case 'http-live-stream-reconnects' $problems
+        Complete-Case $live[0] $problems
     }
 
     if (Test-CaseSelected 'http-cut-file-does-not-replay') {
