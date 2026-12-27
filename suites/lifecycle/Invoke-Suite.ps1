@@ -37,6 +37,15 @@
                                  both are unchanged in the ini (#4488)
       favorites-opens-at-saved-placement  the same ini, Organize Favorites opened: it is at the
                                  stored position
+      reparent-host-destroyed    a clip with subtitles playing, the frame made a child of a window
+                                 another process owns, and that window destroyed: the frame gets
+                                 WM_DESTROY without WM_CLOSE. The media must be closed before exit and
+                                 the exit code 0 (#4257, DrDump 148007015)
+      destroy-messages-posted    the same clip playing, WM_DESTROY and WM_NCDESTROY posted to the frame:
+                                 as above
+
+    The two destroy cases play a generated clip, so they need ffmpeg on the host, and they deploy the
+    build's LAVFilters64 and MPCVR folders with the player.
 
     Nothing here needs real input: these are posted commands and the evidence is a WinEvent hook, so
     the scheduled task is only there to put the player in the console session.
@@ -53,7 +62,7 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
-$description = 'Frame teardown with a modal up: an exit with Options open must close the sheet before the frame (#4257); a settings reset still relaunches'
+$description = 'Frame teardown with a modal up: an exit with Options open must close the sheet before the frame (#4257); a settings reset still relaunches; a frame destroyed without WM_CLOSE closes its media and exits 0'
 $testsRoot = (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path
 $repoRoot = Split-Path $testsRoot -Parent
 $transport = Join-Path $testsRoot 'emulator\tools\GuestTransport.ps1'
@@ -111,6 +120,26 @@ $playerDir = if ($PlayerBinary) { Split-Path (Resolve-Path $PlayerBinary).Path -
              else { $null }
 if (-not $playerDir) { throw 'No player build: pass -PlayerBinary or build this repository (bin\mpc-hc_x64\mpc-hc64.exe).' }
 
+# The destroy cases play a clip with a text subtitle track, so the subtitle renderer's queue is running
+# when the frame comes down; in the field the graph outlived the frame and the exit crashed in it.
+$destroyCases = @(
+    @{ Name = 'reparent-host-destroyed'; How = 'reparent' },
+    @{ Name = 'destroy-messages-posted'; How = 'post' }
+) | Where-Object { Wanted $_.Name }
+$clip = $null
+if ($destroyCases) {
+    $media = Join-Path $PSScriptRoot 'media'
+    $clip = Join-Path $media 'lifecycle.mkv'
+    if (-not (Test-Path $clip)) {
+        New-Item -ItemType Directory -Force $media | Out-Null
+        $srt = Join-Path $media 'lifecycle.srt'
+        $cues = foreach ($i in 0..59) { "$($i + 1)`r`n00:00:{0:D2},000 --> 00:00:{0:D2},900`r`nsubtitle line $($i + 1)`r`n" -f $i }
+        [IO.File]::WriteAllText($srt, ($cues -join "`r`n"))
+        & ffmpeg -hide_banner -loglevel error -y -f lavfi -i 'testsrc2=size=640x360:rate=25' -i $srt -t 60 -map 0:v -map 1:s -c:v libx264 -preset veryfast -pix_fmt yuv420p -c:s srt $clip
+        if ($LASTEXITCODE -ne 0) { throw "ffmpeg failed producing $clip" }
+    }
+}
+
 . $transport
 $cfg = Get-TestBedConfig -Guest $VMName
 $session = Connect-TestGuest -Guest $VMName
@@ -119,12 +148,20 @@ try {
     $consoleUser = if ($cfg.GuestConsoleUser) { $cfg.GuestConsoleUser } else { ("$console" -split '\\')[-1] }
     if (-not $consoleUser) { throw 'Nobody is logged on at the guest console; the player needs a desktop.' }
 
-    # Deploy: no media is played, so the exe and its icon library are all the player needs.
+    # Deploy: the exe and its icon library, and for the destroy cases, which play a clip, the LAV Filters
+    # and MPC Video Renderer folders the player loads from beside itself.
     $stage = Join-Path $OutDir 'player-stage'
-    if (Test-Path $stage) { Get-ChildItem $stage -Recurse -File | ForEach-Object { [IO.File]::Delete($_.FullName) } }
+    if (Test-Path $stage) { Remove-Item $stage -Recurse -Force }
     New-Item -ItemType Directory -Force $stage | Out-Null
     Copy-Item (Join-Path $playerDir 'mpc-hc64.exe') $stage
     if (Test-Path (Join-Path $playerDir 'mpciconlib.dll')) { Copy-Item (Join-Path $playerDir 'mpciconlib.dll') $stage }
+    if ($destroyCases) {
+        foreach ($d in 'LAVFilters64', 'MPCVR') {
+            if (Test-Path (Join-Path $playerDir $d)) { Copy-Item (Join-Path $playerDir $d) $stage -Recurse }
+        }
+        Get-ChildItem $stage -Recurse -Filter '*.pdb' | Remove-Item
+    }
+    $hasMpcvr = Test-Path (Join-Path $stage 'MPCVR\MpcVideoRenderer64.ax')
     $zip = Join-Path $OutDir 'player.zip'
     if (Test-Path $zip) { [IO.File]::Delete($zip) }
     Compress-Archive -Path (Join-Path $stage '*') -DestinationPath $zip
@@ -135,6 +172,7 @@ try {
     }
     Copy-Item -ToSession $session $zip 'C:\mpc-test\lifecycle\player.zip' -Force
     Copy-Item -ToSession $session (Join-Path $PSScriptRoot 'Run-LifecycleCase.guest.ps1') 'C:\mpc-test\lifecycle\' -Force
+    if ($clip) { Copy-Item -ToSession $session $clip 'C:\mpc-test\lifecycle\lifecycle.mkv' -Force }
     Invoke-Command -Session $session {
         if (Test-Path 'C:\mpc-test\lifecycle\player') { Remove-Item 'C:\mpc-test\lifecycle\player' -Recurse -Force }
         Expand-Archive 'C:\mpc-test\lifecycle\player.zip' 'C:\mpc-test\lifecycle\player' -Force
@@ -146,9 +184,9 @@ try {
 
     # One launch per job, from a fresh portable ini, in the console session through a scheduled task.
     function Invoke-LifecycleJob {
-        param([string] $Name, [string] $JobCase, [string] $How, [string] $IniText)
+        param([string] $Name, [string] $JobCase, [string] $How, [string] $IniText, [string] $Media = '')
         $guestOut = "C:\mpc-test\lifecycle\out\$Name"
-        $job = @{ Exe = 'C:\mpc-test\lifecycle\player\mpc-hc64.exe'; OutDir = $guestOut; Case = $JobCase; How = $How; Ids = $ids } | ConvertTo-Json -Depth 4
+        $job = @{ Exe = 'C:\mpc-test\lifecycle\player\mpc-hc64.exe'; OutDir = $guestOut; Case = $JobCase; How = $How; Ids = $ids; Media = $Media } | ConvertTo-Json -Depth 4
         $json = Invoke-Command -Session $session -ArgumentList $job, $guestOut, $IniText, $consoleUser {
             param($job, $out, $iniText, $user)
             $ErrorActionPreference = 'Continue'
@@ -157,7 +195,7 @@ try {
             New-Item -ItemType Directory $out | Out-Null
             & icacls $out /grant 'Users:(OI)(CI)M' | Out-Null
             Get-ChildItem 'C:\mpc-test\lifecycle\player' -Filter '*.ini' | ForEach-Object { [IO.File]::Delete($_.FullName) }
-            Remove-Item 'C:\mpc-test\lifecycle\player\default.mpcpl' -Force -ErrorAction SilentlyContinue
+            Remove-Item 'C:\mpc-test\lifecycle\player\default.mpcpl', 'C:\mpc-test\lifecycle\player\player.log' -Force -ErrorAction SilentlyContinue
             [IO.File]::WriteAllText('C:\mpc-test\lifecycle\player\mpc-hc64.ini', $iniText, [Text.Encoding]::Unicode)
             [IO.File]::WriteAllText('C:\mpc-test\lifecycle\job.json', $job)
 
@@ -353,6 +391,26 @@ try {
         if ($run.instancesLeft -ne 1) { $p += "$($run.instancesLeft) instances running afterwards, not 1" }
         if ($run.iniAfter -match 'ResetMarker') { $p += 'the settings survived the reset' }
         Complete-Case 'options-reset-relaunches' $p
+    }
+
+    # The frame destroyed without WM_CLOSE while a file plays (#4257, DrDump 148007015). A launcher that
+    # embeds the player makes the frame a child of its own window and destroys that window, or a tool
+    # posts the destroy messages. Before the fix the frame either threw on the destroy message (0xDEADBEEF
+    # without the crash reporter) or, in 2.8.7, exited with the graph still running and crashed in the
+    # subtitle queue. The player log must show the media closed, which only OnClose's teardown does.
+    if ($destroyCases) {
+        $renderer = if ($hasMpcvr) { "DSVidRen=14`r`n" } else { '' }
+        $destroyIni = "[Settings]`r`nUpdaterAutoCheck=0`r`nKeepHistory=0`r`nDebugLogMask=1`r`nMute=1`r`n$renderer"
+        foreach ($x in $destroyCases) {
+            $run = Invoke-LifecycleJob -Name $x.Name -JobCase 'destroy' -How $x.How -IniText $destroyIni -Media 'C:\mpc-test\lifecycle\lifecycle.mkv'
+            $p = @()
+            if (-not $run.playing) { $p += 'the clip did not open' }
+            if (-not $run.exited) { $p += 'the player did not exit within 30 s' }
+            elseif ($run.exitCode -ne 0) { $p += ('exit code 0x{0:X8}' -f [int]$run.exitCode) } # an NTSTATUS arrives negative
+            if ($run.log -notmatch 'CloseMedia - completed') { $p += 'the player log does not show the media closed' }
+            if ($run.log -match 'ThrowAndForceClose') { $p += 'the player log shows ThrowAndForceClose' }
+            Complete-Case $x.Name $p
+        }
     }
 }
 finally {

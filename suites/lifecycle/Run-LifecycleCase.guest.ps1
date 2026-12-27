@@ -45,6 +45,13 @@
 #             destroy, so a session that never opened them overwrote the stored position (#4488).
 #   favorites Organize Favorites is opened (ID_FAVORITES_ORGANIZE posted) and its window rect
 #             recorded, then WM_CLOSE. A guard that the stored placement is still restored on show.
+#   destroy   The job's Media plays (the title shows its name), then the frame is destroyed without a
+#             WM_CLOSE. How 'reparent': a window this process owns becomes the frame's parent
+#             (SetParent, as launchers that embed the player do) and is then destroyed, which destroys
+#             the frame as its child. How 'post': WM_DESTROY and WM_NCDESTROY are posted to the frame.
+#             Recorded: the exit code and the player log. Before the fix the frame threw on the destroy
+#             message, or in 2.8.7 exited with the graph still running and crashed in the subtitle
+#             queue (#4257, DrDump 148007015).
 param([Parameter(Mandatory)] [string] $Job)
 
 $ErrorActionPreference = 'Stop'
@@ -79,6 +86,11 @@ public static class Life {
     [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr h);
     [DllImport("user32.dll")] static extern int GetDlgCtrlID(IntPtr h);
     [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr h, uint m, IntPtr w, IntPtr l);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetWindowText(IntPtr h, StringBuilder s, int n);
+    public static string Title(IntPtr h) { var sb = new StringBuilder(512); GetWindowText(h, sb, 512); return sb.ToString(); }
+    [DllImport("user32.dll")] public static extern IntPtr SetParent(IntPtr child, IntPtr parent);
+    [DllImport("user32.dll")] public static extern bool DestroyWindow(IntPtr h);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr CreateWindowEx(int ex, string cls, string name, int style, int x, int y, int w, int h, IntPtr parent, IntPtr menu, IntPtr inst, IntPtr p);
     [DllImport("user32.dll")] static extern IntPtr SetWinEventHook(uint min, uint max, IntPtr mod, WinEventProc f, uint pid, uint tid, uint flags);
     [DllImport("user32.dll")] static extern bool UnhookWinEvent(IntPtr h);
     [DllImport("user32.dll")] static extern int GetMessage(out MSG m, IntPtr h, uint a, uint b);
@@ -146,7 +158,8 @@ function Wait-For {
 
 try {
     $exeName = [IO.Path]::GetFileNameWithoutExtension($j.Exe)
-    $script:proc = Start-Process $j.Exe -ArgumentList '/new' -PassThru
+    $launchArgs = if ($j.Media) { "`"$($j.Media)`" /new" } else { '/new' }
+    $script:proc = Start-Process $j.Exe -ArgumentList $launchArgs -PassThru
     $pid0 = [uint32]$script:proc.Id
     $frame = Wait-For { [Life]::TopLevel($pid0, 'MediaPlayerClassicW') | Select-Object -First 1 } 15000
     if (-not $frame) { throw 'the player window did not appear' }
@@ -163,6 +176,29 @@ try {
         else { [void][Life]::PostMessage($frame, 0x0111, [IntPtr][int]$j.Ids.FileExit, [IntPtr]::Zero) }
         $result.exited = $script:proc.WaitForExit(20000)
         $result.exitCode = if ($result.exited) { $script:proc.ExitCode } else { $null }
+        return
+    }
+
+    if ($j.Case -eq 'destroy') {
+        $name = [IO.Path]::GetFileNameWithoutExtension($j.Media)
+        $result.playing = [bool](Wait-For { if ([Life]::Title($frame) -like "*$name*") { $true } } 20000)
+        if (-not $result.playing) { throw "the title never showed $name" }
+        Start-Sleep -Seconds 3   # a few subtitle lines through the queue
+        if ($j.How -eq 'reparent') {
+            # WS_OVERLAPPEDWINDOW | WS_VISIBLE, owned by this process's thread
+            $hostWnd = [Life]::CreateWindowEx(0, 'STATIC', 'lifecycle host', 0x10CF0000, 100, 100, 800, 600, [IntPtr]::Zero, [IntPtr]::Zero, [IntPtr]::Zero, [IntPtr]::Zero)
+            if ($hostWnd -eq [IntPtr]::Zero) { throw 'could not create the host window' }
+            [void][Life]::SetParent($frame, $hostWnd)
+            Start-Sleep -Milliseconds 1500
+            $result.hostDestroyed = [Life]::DestroyWindow($hostWnd)
+        } else {
+            [void][Life]::PostMessage($frame, 0x0002, [IntPtr]::Zero, [IntPtr]::Zero) # WM_DESTROY
+            [void][Life]::PostMessage($frame, 0x0082, [IntPtr]::Zero, [IntPtr]::Zero) # WM_NCDESTROY
+        }
+        $result.exited = $script:proc.WaitForExit(30000)
+        $result.exitCode = if ($result.exited) { $script:proc.ExitCode } else { $null }
+        $log = Join-Path (Split-Path $j.Exe -Parent) 'player.log'
+        $result.log = if (Test-Path $log) { [IO.File]::ReadAllText($log) } else { '' }
         return
     }
 
