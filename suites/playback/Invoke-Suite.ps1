@@ -3093,6 +3093,30 @@ try {
             else { Complete-Case 'album-in-media-overlay' $smtcProblems }
         }
     }
+
+    # 79. An MP4 subtitle track is named from its trak/udta/name when the hdlr name is broken: #634.
+    #    tracknames.mp4's one subtitle track has the hdlr name cut short by a byte, as the muxer behind #634
+    #    wrote it (e6 96 00 for the last character), and the whole name in udta/name. LAV's ffmpeg maps
+    #    udta/name to the stream title (558f7eaa6e, 2023) and LAV Splitter prefers the title to handler_name.
+    #    Upstream ffmpeg (e59d964a3c) keys it "name" instead, so a LAV update that took upstream's line would
+    #    name the track from the hdlr name again, decoded as CP-1252. The track is switched on with
+    #    ID_STREAM_SUB_NEXT (954) and /variables.html's subtitletrack paragraph must carry the whole name.
+    if (Test-CaseSelected 'mp4-track-name-from-udta') {
+        $trackName = [string]::new([char[]]@(0x7B80, 0x4F53, 0x4E2D, 0x6587))
+        $c = Invoke-PlayerCase -Name 'mp4-track-name-from-udta' -Clip 'tracknames.mp4' -Settings $web `
+            -HttpAt '1.5|POST|/command.html|wm_command=954', '2.5|GET|/variables.html|'
+        $answers = @($c.Run.http)
+        $problems = @((Get-ProcessProblem $c.Run))
+        if ($answers.Count -lt 2 -or $answers[1].status -ne 200) {
+            $problems += "the web requests got status $(($answers | ForEach-Object { $_.status }) -join ', '), expected 200, 200"
+        } else {
+            $line = @($answers[1].bodyText -split "`n" | Where-Object { $_ -match 'id="subtitletrack"' })[0]
+            if (-not $line) { $problems += '/variables.html has no subtitletrack paragraph' }
+            elseif ($line -notmatch [regex]::Escape($trackName)) { $problems += "the subtitle track is not named from udta/name: $($line.Trim())" }
+            else { Note Gray "      $($line.Trim())" }
+        }
+        Complete-Case 'mp4-track-name-from-udta' $problems
+    }
 }
 finally {
     Remove-PSSession $session -ErrorAction SilentlyContinue

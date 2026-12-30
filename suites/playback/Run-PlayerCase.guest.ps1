@@ -1176,4 +1176,7 @@ if ($rendererNames.Count) {
 if ($PluggedScale -and $pluggedScreen) { $result.plugged.restored = Set-PrimaryScale 0 $pluggedScreen.DeviceName }
 
 $result.finished = (Get-Date).ToString('o')
-$result | ConvertTo-Json -Depth 4 | Set-Content $Out
+# UTF-8: the guest is Windows PowerShell 5.1, whose Set-Content otherwise writes the ANSI code page and turns
+# text from the media or the player (a CJK track name in a web body, say) into "?". The BOM is what its
+# Get-Content needs to read the file back as UTF-8.
+$result | ConvertTo-Json -Depth 4 | Set-Content $Out -Encoding UTF8

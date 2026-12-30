@@ -261,6 +261,66 @@ Invoke-FFmpeg $steps @(
     '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-preset', 'veryfast', '-c:a', 'pcm_s16le'
 )
 
+# --- tracknames.mp4: quad.mp4 plus one tx3g subtitle track named as in #634 ---
+# The track is Chinese and named U+7B80 U+4F53 U+4E2D U+6587. Its hdlr name has
+# the last byte of the last character zeroed (e6 96 87 -> e6 96 00), which is
+# what the muxer behind clsid2/mpc-hc#634 wrote, so the hdlr name alone is not
+# valid UTF-8. A trak/udta/name atom carries the whole name, as that file's did.
+# ffmpeg writes moov after mdat, so growing moov moves no chunk offsets.
+$trackName = [string]::new([char[]]@(0x7B80, 0x4F53, 0x4E2D, 0x6587))
+$tracknames = Join-Path $OutDir 'tracknames.mp4'
+if ($Force -or -not (Test-Path $tracknames)) {
+    $namesSrt = Join-Path $OutDir 'tracknames.srt'
+    [IO.File]::WriteAllText($namesSrt, "1`r`n00:00:00,000 --> 00:00:04,000`r`nsubtitle line`r`n")
+    $namesPlain = Join-Path $OutDir 'tracknames-plain.mp4'
+    Remove-Item $namesPlain -ErrorAction SilentlyContinue
+    Invoke-FFmpeg $namesPlain @(
+        '-i', $plain, '-i', $namesSrt, '-map', '0', '-map', '1', '-c', 'copy', '-c:s', 'mov_text',
+        '-metadata:s:s:0', 'language=chi', '-metadata:s:s:0', "handler_name=$trackName"
+    )
+    $b = [IO.File]::ReadAllBytes($namesPlain)
+    $be32 = { param([long] $p) ([long] $b[$p] -shl 24) -bor ([long] $b[$p + 1] -shl 16) -bor ([long] $b[$p + 2] -shl 8) -bor [long] $b[$p + 3] }
+    $atoms = {
+        param([long] $start, [long] $end)
+        for ($p = $start; $p + 8 -le $end; ) {
+            $size = & $be32 $p
+            if ($size -lt 8) { throw "tracknames: bad atom size at $p" }
+            [pscustomobject]@{ pos = $p; size = $size; type = [Text.Encoding]::ASCII.GetString($b, $p + 4, 4) }
+            $p += $size
+        }
+    }
+    $child = { param($parent, [string] $type) & $atoms ($parent.pos + 8) ($parent.pos + $parent.size) | Where-Object type -eq $type | Select-Object -First 1 }
+    $moov = & $atoms 0 $b.Length | Where-Object type -eq 'moov'
+    if (-not $moov -or $moov.pos + $moov.size -ne $b.Length) { throw 'tracknames: moov is not the last atom' }
+    $trak = $null; $hdlr = $null
+    foreach ($t in @(& $atoms ($moov.pos + 8) ($moov.pos + $moov.size) | Where-Object type -eq 'trak')) {
+        $h = & $child (& $child $t 'mdia') 'hdlr'
+        if ([Text.Encoding]::ASCII.GetString($b, $h.pos + 16, 4) -in 'sbtl', 'text') { $trak = $t; $hdlr = $h; break }
+    }
+    if (-not $trak) { throw 'tracknames: no subtitle trak' }
+    if (& $child $trak 'udta') { throw 'tracknames: the subtitle trak already has a udta' }
+    $nul = [Array]::IndexOf($b, [byte] 0, [int] ($hdlr.pos + 32))
+    if ($nul -le $hdlr.pos + 32 -or $nul -ge $hdlr.pos + $hdlr.size) { throw 'tracknames: no hdlr name' }
+    $b[$nul - 1] = 0
+    $nameBytes = [Text.Encoding]::UTF8.GetBytes($trackName)
+    $udta = [byte[]]::new(16 + $nameBytes.Length)
+    $sizeBytes = { param([long] $v) [byte[]]@((($v -shr 24) -band 255), (($v -shr 16) -band 255), (($v -shr 8) -band 255), ($v -band 255)) }
+    [Array]::Copy((& $sizeBytes $udta.Length), 0, $udta, 0, 4)
+    [Array]::Copy([Text.Encoding]::ASCII.GetBytes('udta'), 0, $udta, 4, 4)
+    [Array]::Copy((& $sizeBytes (8 + $nameBytes.Length)), 0, $udta, 8, 4)
+    [Array]::Copy([Text.Encoding]::ASCII.GetBytes('name'), 0, $udta, 12, 4)
+    [Array]::Copy($nameBytes, 0, $udta, 16, $nameBytes.Length)
+    [Array]::Copy((& $sizeBytes ($trak.size + $udta.Length)), 0, $b, $trak.pos, 4)
+    [Array]::Copy((& $sizeBytes ($moov.size + $udta.Length)), 0, $b, $moov.pos, 4)
+    $at = [int] ($trak.pos + $trak.size)
+    $out = [byte[]]::new($b.Length + $udta.Length)
+    [Array]::Copy($b, 0, $out, 0, $at)
+    [Array]::Copy($udta, 0, $out, $at, $udta.Length)
+    [Array]::Copy($b, $at, $out, $at + $udta.Length, $b.Length - $at)
+    [IO.File]::WriteAllBytes($tracknames, $out)
+    Remove-Item $namesPlain, $namesSrt
+}
+
 # Read the reference back: which colour ended up in which corner, and the
 # rotated picture's shape. A quarter of the way in from each corner is well
 # inside a quadrant.
@@ -605,6 +665,11 @@ $clips = [ordered]@{
         }
         'bluered.mkv' = [ordered]@{ seconds = 20; note = 'flat blue for the first second, flat red after; no audio' }
         'steps.mkv' = [ordered]@{ seconds = 20; note = 'sine 300+100k Hz in segment k = 2k..2k+2 s' }
+        'tracknames.mp4' = [ordered]@{
+            audio         = @([ordered]@{ track = 1; default = $true; tones = @(440, 440) })
+            subtitleNames = @($trackName)
+            note          = 'quad.mp4 plus one chi tx3g track: hdlr name with its last byte zeroed, the whole name in trak/udta/name'
+        }
     }
 }
 $clips | ConvertTo-Json -Depth 8 | Set-Content (Join-Path $OutDir 'clips.json')
