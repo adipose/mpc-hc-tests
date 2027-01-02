@@ -212,6 +212,14 @@ try {
             [void] $mpcpl.AppendLine("$i,filename,C:\mpc-test\media\list30\$name")
         }
         [IO.File]::WriteAllText('C:\mpc-test\media\list30.mpcpl', $mpcpl.ToString(), [Text.UTF8Encoding]::new($true))
+        # A folder for the folder-add duplicate case: a.mkv with a subtitle beside it, and b.mkv with
+        # b.wav, which autoload attaches to b.mkv's entry as an audio dub.
+        if (Test-Path 'C:\mpc-test\media\dupadd') { Remove-Item 'C:\mpc-test\media\dupadd' -Recurse -Force }
+        New-Item -ItemType Directory 'C:\mpc-test\media\dupadd' | Out-Null
+        Copy-Item 'C:\mpc-test\media\stereo.mkv' 'C:\mpc-test\media\dupadd\a.mkv'
+        Copy-Item 'C:\mpc-test\media\twotracks.mkv' 'C:\mpc-test\media\dupadd\b.mkv'
+        Copy-Item 'C:\mpc-test\media\dub.wav' 'C:\mpc-test\media\dupadd\b.wav'
+        [IO.File]::WriteAllText('C:\mpc-test\media\dupadd\a.srt', "1`r`n00:00:00,500 --> 00:00:02,000`r`nsub`r`n", [Text.Encoding]::ASCII)
         # Playlists that list themselves, for the m3u recursion cases. self.m3u lists clip.mkv (stereo.mkv), then
         # itself by its bare name and again by another spelling, upper case through ..\. a.m3u lists a.mkv
         # (stereo.mkv) and b.m3u, which lists b.mkv (twotracks.mkv, 1200 Hz on its default track) and a.m3u.
@@ -1352,6 +1360,47 @@ try {
                 if ($listState.hscroll) { $problems += 'a horizontal scrollbar appeared on the restored playlist' }
             }
             Complete-Case 'playlist-no-horizontal-scrollbar' $problems
+        } finally {
+            Invoke-Command -Session $session { Remove-Item 'C:\mpc-test\player\default.mpcpl' -Force -ErrorAction SilentlyContinue }
+        }
+    }
+
+    # 27b. Adding a folder skips files already in the playlist (AddItemNoDuplicate), and that includes the
+    #    audio files autoload attached to an entry added earlier in the same pass. Perf backlog R6 replaced the
+    #    walk of the whole list per file with a set of lower-cased names; the set has to take in what
+    #    AutoLoadFiles added, or b.wav, which sorts after b.mkv, becomes an entry of its own. The folder is
+    #    given twice, the second time in upper case, which must add nothing. What is asserted is the
+    #    default.mpcpl the player saves right after the add (RememberPlaylistItems at its default on): two
+    #    entries, a.mkv with a.srt autoloaded and b.mkv with b.wav. Every build so far passes; this guards the
+    #    behaviour, not the speed.
+    if (Test-CaseSelected 'folder-add-skips-duplicates') {
+        Invoke-Command -Session $session { Remove-Item 'C:\mpc-test\player\default.mpcpl' -Force -ErrorAction SilentlyContinue }
+        try {
+            $c = Invoke-PlayerCase -Name 'folder-add-skips-duplicates' -Clip 'dupadd' -Switches '"C:\MPC-TEST\MEDIA\DUPADD" /play' `
+                -IniSections @{ 'ToolBars\Playlist' = @{ Visible = 1 } } -ProbeAt '3' -CloseAtSec 5
+            $listState = @($c.Run.probes)[0]
+            $problems = @((Get-ProcessProblem $c.Run))
+            if (-not $c.Run.closeSent) { $problems += 'the close request did not reach a window' }
+            if (-not $listState -or -not $listState.found) {
+                $problems += 'the playlist list control was not found'
+            } elseif ($listState.count -ne 2) {
+                $problems += "$($listState.count) playlist entries, expected 2 (a.mkv, b.mkv with b.wav)"
+            }
+            $saved = Invoke-Command -Session $session {
+                $p = 'C:\mpc-test\player\default.mpcpl'
+                if (Test-Path $p) { @(Get-Content $p -Encoding UTF8) } else { $null }
+            }
+            if (-not $saved) {
+                $problems += 'no default.mpcpl was saved'
+            } else {
+                # Compare without the folder's spelling: the first add gives it in lower case.
+                $lines = @($saved | Where-Object { $_ -match '^\d+,(filename|subtitle),' } | ForEach-Object { ($_ -replace '^(\d+,\w+,).*\\', '$1').ToLowerInvariant() })
+                $expected = @('1,filename,a.mkv', '1,subtitle,a.srt', '2,filename,b.mkv', '2,filename,b.wav')
+                if (($lines -join '|') -ne ($expected -join '|')) {
+                    $problems += "default.mpcpl lists '$($lines -join ' | ')', expected '$($expected -join ' | ')'"
+                }
+            }
+            Complete-Case 'folder-add-skips-duplicates' $problems
         } finally {
             Invoke-Command -Session $session { Remove-Item 'C:\mpc-test\player\default.mpcpl' -Force -ErrorAction SilentlyContinue }
         }
