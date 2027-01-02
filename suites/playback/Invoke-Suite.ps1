@@ -3189,6 +3189,46 @@ try {
         }
         Complete-Case 'mp4-track-name-from-udta' $problems
     }
+
+    # 80. SMTC keeps following the player after the first file: #4450. e21c9fcfff gave MediaTransControls an
+    #    m_active flag that Init set once and CloseMedia cleared on every file change, so from the second file
+    #    on the state and timeline updates returned early: Windows kept the first file's end and a frozen
+    #    position, and the status stayed Playing through a pause, so a head unit's play/pause sent Pause to a
+    #    paused player. Read from outside the player with the smtc control step, as the head unit sees it:
+    #    stereo.mkv (4 s) is skipped to long.mkv (20 s) at 3 s; the session must then report long.mkv's end
+    #    and a moving position, show a pause posted at 10 s as Paused, and resume on a play/pause sent through
+    #    SMTC at 12 s (smtc:0:1). The timeline is sent at most every 2 s while playing, so reads 3 s apart see
+    #    at least one update between them.
+    if (Test-CaseSelected 'smtc-follows-next-file') {
+        $c = Invoke-PlayerCase -Name 'smtc-follows-next-file' -Clip 'stereo.mkv' `
+            -Switches '"C:\mpc-test\media\long.mkv" /play' -Settings @{ UseSMTC = 1 } `
+            -PostCommands '3:922,10:888' -ControlAt '2.5:smtc:0,6:smtc:0,9:smtc:0,11.5:smtc:0,12:smtc:0:1,15:smtc:0' -CloseAtSec 16
+        $problems = @((Get-ProcessProblem $c.Run))
+        $posts = @($c.Run.posts)
+        $steps = @($c.Run.controls | Where-Object { $_.op -eq 'smtc' })
+        # the player's own session in each reading; a reading without one stays $null
+        # a toggle step carries toggleAccepted and a reading does not (the suite runs strict, so test for the name)
+        $reads = @($steps | Where-Object { -not $_.PSObject.Properties['toggleAccepted'] } | ForEach-Object {
+            $s = @($_.sessions | Where-Object { $_.app -like '*mpc-hc64*' })[0]
+            if ($s) { $s | Add-Member -NotePropertyName at -NotePropertyValue $_.at -PassThru } else { $null } })
+        $toggle = @($steps | Where-Object { $_.PSObject.Properties['toggleAccepted'] })[0]
+        if (@($posts | Where-Object delivered).Count -ne 2) { $problems += 'the posted skip or pause did not reach a window' }
+        if ($reads.Count -ne 5 -or @($reads | Where-Object { $_ }).Count -ne 5) {
+            $problems += "the player's SMTC session was not found at every read: $(($steps | ConvertTo-Json -Compress -Depth 4))"
+        } else {
+            $first, $second, $third, $paused, $resumed = $reads
+            if ([math]::Abs($first.end - 4) -gt 1) { $problems += "first file: SMTC end $($first.end) s, expected about 4" }
+            foreach ($r in $second, $third) {
+                if ([math]::Abs($r.end - 20) -gt 1) { $problems += "at $($r.at) s, after the skip: SMTC end $($r.end) s, expected about 20 (the second file's)" }
+            }
+            if ($third.position - $second.position -lt 1) { $problems += "after the skip the SMTC position did not move: $($second.position) s at $($second.at) s, $($third.position) s at $($third.at) s" }
+            if ($paused.status -ne 'Paused') { $problems += "after the posted pause SMTC reports $($paused.status), expected Paused" }
+            if (-not $toggle -or -not $toggle.toggleAccepted) { $problems += 'the play/pause sent through SMTC was not accepted' }
+            if ($resumed.status -ne 'Playing') { $problems += "after the play/pause sent through SMTC it reports $($resumed.status), expected Playing" }
+            if ($resumed.position - $paused.position -lt 1) { $problems += "after the play/pause sent through SMTC the position did not move: $($paused.position) s, then $($resumed.position) s" }
+        }
+        Complete-Case 'smtc-follows-next-file' $problems
+    }
 }
 finally {
     Remove-PSSession $session -ErrorAction SilentlyContinue

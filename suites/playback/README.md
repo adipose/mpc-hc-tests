@@ -65,6 +65,12 @@ Run-ApiCase.guest.ps1     target side for the /slave API cases: host a window
      rect, the DWM extended frame bounds (their difference is the invisible
      border the player inflates its work area by), the maximized state and
      the primary monitor's work area;
+   - **SMTC session** -- for a case with `UseSMTC=1`, the player's System
+     Media Transport Controls session as Windows reports it to anything
+     outside the player (the taskbar flyout, a Bluetooth head unit), read by
+     the `smtc` control step: its title, artist, album, playback status and
+     timeline at given times, and a play/pause sent through it, as a head
+     unit's button does;
    - **web answers** -- for a case with the web interface on, timed HTTP
      requests to `http://127.0.0.1:<port>` (the server binds IPv4 only):
      status, elapsed ms, and the body (saved as `http-<n>.bin`). A
@@ -188,6 +194,7 @@ centre the box there. The band cases only ask which colour is present.
 | `album-in-info-bar` | `album.mp3`, `album.flac` and `album.m4a` (ID3v2 TALB, FLAC ALBUM, MP4 alb) with the information bar shown: an Album line saying `Sine Sessions` right after Author; `noalbum.mp3` (title and artist only) has Author and no Album line (unfixed develop 760caa2541: no Album line for any of them) | #4497 (patch879) |
 | `album-in-media-overlay` | the same four runs with `UseSMTC=1`: the player's session in Windows' media overlay (`GlobalSystemMediaTransportControlsSessionManager`, read in the console session) has AlbumTitle `Sine Sessions` for the tagged clips and empty for `noalbum.mp3` (unfixed: empty for all). Skipped, with the reason, when the session manager cannot be read or holds no session for the player | #4497 (patch879) |
 | `mp4-track-name-from-udta` | `tracknames.mp4`, whose one tx3g track has its `hdlr` name cut short by a byte as in #634 and the whole name 简体中文 in `trak/udta/name`: after `ID_STREAM_SUB_NEXT`, `/variables.html`'s subtitletrack paragraph carries 简体中文 (without the `udta/name` atom: `ç®€ä½“ä¸­æ–`, the `hdlr` name decoded as CP-1252) | #634 (patch907) |
+| `smtc-follows-next-file` | `UseSMTC=1`, `stereo.mkv` skipped to `long.mkv` at 3 s, the player's SMTC session read from outside it: after the skip it reports the second file's 20 s end and a moving position, a pause posted at 10 s shows as Paused, and a play/pause sent through SMTC resumes it (unfixed develop e1bbff4c83: the first file's 4 s end, a frozen position, Playing through the pause) | #4450 (patch868) |
 
 `-Case <pattern>` runs only the cases whose name matches (one pattern per
 argument, `-like` wildcards), e.g. `-Case default-audio-track` or

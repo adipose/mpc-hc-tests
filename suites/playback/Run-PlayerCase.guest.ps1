@@ -92,7 +92,9 @@ param(
                                          # read from the screen, so nothing may cover the pane.
                                          # <sec>:smtc:0 records every media session Windows' media
                                          # overlay holds, as "sessions", a list of {app, title,
-                                         # artist, album}.
+                                         # artist, album, status, position, end, updatedSecondsAgo};
+                                         # <sec>:smtc:0:1 sends play/pause to the player's session
+                                         # first and records "toggleAccepted".
                                          # <sec>:slider:<ctrl> records a dialog trackbar's TBM_GETPOS as
                                          # "pos".
                                          # Decimal. Recorded under "controls".
@@ -630,9 +632,13 @@ function Invoke-ControlStep {
     if ($Step.op -eq 'smtc') {
         # <sec>:smtc:0, no control: what Windows' media overlay holds, read through
         # GlobalSystemMediaTransportControlsSessionManager (Windows 10 1809+), as "sessions", a list of
-        # {app, title, artist, album}, one per media session on the desktop. This runner is Windows PowerShell,
-        # which projects WinRT types. "error" says why nothing could be read; each wait is capped at 5 s.
-        $sessions = [System.Collections.Generic.List[object]]::new(); $err = $null
+        # {app, title, artist, album, status, position, end, updatedSecondsAgo}, one per media session on the
+        # desktop (the timeline in seconds, updatedSecondsAgo since the app last sent it). <sec>:smtc:0:1 also
+        # sends play/pause to the player's session first, as a head unit's button does, and records whether it
+        # was accepted as "toggleAccepted". This runner is Windows PowerShell, which projects WinRT types.
+        # "error" says why nothing could be read; each wait is capped at 5 s. The manager is asked for afresh
+        # every time: without a message pump a kept one never sees sessions registered after it was made.
+        $sessions = [System.Collections.Generic.List[object]]::new(); $err = $null; $toggleAccepted = $null
         try {
             Add-Type -AssemblyName System.Runtime.WindowsRuntime
             $asTask = @([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object {
@@ -646,12 +652,22 @@ function Invoke-ControlStep {
             $managerType = [Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager, Windows.Media.Control, ContentType = WindowsRuntime]
             $propsType = [Windows.Media.Control.GlobalSystemMediaTransportControlsSessionMediaProperties, Windows.Media.Control, ContentType = WindowsRuntime]
             $manager = & $await ($managerType::RequestAsync()) $managerType
+            if ($Step.value -eq 1) {
+                $player = @($manager.GetSessions() | Where-Object { $_.SourceAppUserModelId -like '*mpc-hc64*' })[0]
+                $toggleAccepted = if ($player) { [bool] (& $await ($player.TryTogglePlayPauseAsync()) ([bool])) } else { $false }
+            }
             foreach ($s in $manager.GetSessions()) {
                 $p = & $await ($s.TryGetMediaPropertiesAsync()) $propsType
-                $sessions.Add([ordered]@{ app = $s.SourceAppUserModelId; title = $p.Title; artist = $p.Artist; album = $p.AlbumTitle })
+                $t = $s.GetTimelineProperties()
+                $sessions.Add([ordered]@{ app = $s.SourceAppUserModelId; title = $p.Title; artist = $p.Artist; album = $p.AlbumTitle
+                                          status = "$($s.GetPlaybackInfo().PlaybackStatus)"
+                                          position = [math]::Round($t.Position.TotalSeconds, 2); end = [math]::Round($t.EndTime.TotalSeconds, 2)
+                                          updatedSecondsAgo = [math]::Round(([DateTimeOffset]::Now - $t.LastUpdatedTime).TotalSeconds, 2) })
             }
         } catch { $err = $_.Exception.Message }
-        return [ordered]@{ at = $Step.at; op = 'smtc'; ctrl = 0; sessions = @($sessions); error = $err }
+        $record = [ordered]@{ at = $Step.at; op = 'smtc'; ctrl = 0; sessions = @($sessions); error = $err }
+        if ($Step.value -eq 1) { $record.toggleAccepted = $toggleAccepted }
+        return $record
     }
     # fprobe is a probe of a control in the player's own frame (its status bar, its toolbars) rather than in a dialog;
     # sbar captures the bar such a control sits in, redraw repaints it.
