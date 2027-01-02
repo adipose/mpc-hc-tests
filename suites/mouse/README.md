@@ -85,7 +85,7 @@ a window, and `GetCursorPos` fails inside the process under test.
 | `drop-one-file-opens` | one clip dragged onto the video of an idle player (a real OLE drag, see below) | the player takes the drop, the playlist holds it alone and it opens |
 | `drop-several-files-queued` | three clips dragged onto the video of an idle player | the playlist holds all three in the order dragged, and the first plays |
 | `drop-ctrl-appends` | two clips dragged onto the video with Ctrl held while a third plays | the playlist grows by the two after the playing one, and the playing file keeps playing (the unfixed build paused it: `OnDropFiles` paused a running graph before it looked at the append flag, #4509) |
-| `drop-subtitle-while-playing` | an `.srt` dragged onto a playing clip, then onto a player with nothing open | it loads as a subtitle (the status bar names it) with the playlist and playback unchanged; on the idle player the drop is taken and nothing opens |
+| `drop-subtitle-while-playing` | an `.srt` dragged onto a playing clip, then onto a player with nothing open | it loads as a subtitle (the status bar names it) with the playlist and playback unchanged; on the idle player the drop is taken, nothing opens and the status bar shows "Failed to load subtitle file" |
 | `drop-folder-expands` | a folder of two clips dragged onto the video | both are queued (`PathUtils::ParseDirs`) and the first plays |
 | `drop-on-playlist-appends` | two clips dragged onto the docked playlist while a third plays | the playlist's own drop target appends them and playback does not change |
 | `drop-on-playlist-while-disabled` | the same with Options open, so the frame is disabled and ole32 gives the drop to the frame | the frame hands it on to the playlist, which appends (#4265) |
