@@ -39,6 +39,11 @@
                                  messages instead hangs every close for the 10 s before TerminateThread:
                                  OnVariables sends TBM_GETPOS to the volume slider
                                  (Run-WebCloseCase.guest.ps1)
+      variables-track-names      one launch on a clip with an audio track and a default German subtitle
+                                 with the internal audio switcher on, one with it off. Both must report a
+                                 non-empty [audiotrack] and a [subtitletrack] naming the German track, as
+                                 text/html. Before the fix (#4490) the audio name came only from the
+                                 switcher and was empty without it (Run-WebVariablesCase.guest.ps1)
 
     A torn walk does not have to fault: in 120 s runs the unfixed build survived on the host and on a
     guest while reporting sizes it never had, so the sizes are what separates the builds. The 503 count
@@ -130,7 +135,7 @@ try {
         foreach ($d in 'C:\mpc-test', 'C:\mpc-test\web', 'C:\mpc-test\web\media', 'C:\mpc-test\web\out') { if (-not (Test-Path $d)) { New-Item -ItemType Directory $d | Out-Null } }
     }
     Copy-Item -ToSession $session $zip 'C:\mpc-test\web\player.zip' -Force
-    foreach ($guestScript in 'Run-WebStressCase.guest.ps1', 'Run-WebSplitHeaderCase.guest.ps1', 'Run-WebMalformedCase.guest.ps1', 'Run-WebCloseCase.guest.ps1') { Copy-Item -ToSession $session (Join-Path $PSScriptRoot $guestScript) 'C:\mpc-test\web\' -Force }
+    foreach ($guestScript in 'Run-WebStressCase.guest.ps1', 'Run-WebSplitHeaderCase.guest.ps1', 'Run-WebMalformedCase.guest.ps1', 'Run-WebCloseCase.guest.ps1', 'Run-WebVariablesCase.guest.ps1') { Copy-Item -ToSession $session (Join-Path $PSScriptRoot $guestScript) 'C:\mpc-test\web\' -Force }
     foreach ($clip in $clips) { Copy-Item -ToSession $session (Join-Path $media $clip) 'C:\mpc-test\web\media\' -Force }
     Invoke-Command -Session $session {
         if (Test-Path 'C:\mpc-test\web\player') { Remove-Item 'C:\mpc-test\web\player' -Recurse -Force }
@@ -280,6 +285,25 @@ try {
         $times = @($run.rounds | ForEach-Object { $_.closeMs } | Sort-Object)
         if ($times.Count) { Note Gray ("  {0} rounds, close ms min {1} median {2} max {3}, answers per round ~{4}" -f $times.Count, $times[0], $times[[int]($times.Count / 2)], $times[-1], [int](($run.rounds | Measure-Object answers -Average).Average)) }
         Complete-Case 'close-under-requests' $p
+    }
+
+    if (Wanted 'variables-track-names') {
+        $p = @()
+        # subs.mkv has one audio track and two subtitle tracks, the German one flagged default.
+        foreach ($switcher in 1, 0) {
+            $label = if ($switcher) { 'switcher on' } else { 'switcher off' }
+            $job = @{ Clip = 'C:\mpc-test\web\media\subs.mkv'; Port = $port }
+            $name = "variables-track-names-switcher$switcher"
+            $run = Invoke-WebJob -Name $name -Job $job -IniText ($ini + "`r`nEnableAudioSwitcher=$switcher`r`n") -TimeoutSec 90 -Script 'Run-WebVariablesCase.guest.ps1'
+            if ($run.status -ne 200) { $p += "${label}: status $($run.status)" }
+            if ("$($run.contentType)" -notlike 'text/html*') { $p += "${label}: content type '$($run.contentType)', expected text/html" }
+            if (-not "$($run.audiotrack)".Trim()) { $p += "${label}: [audiotrack] is empty" }
+            if ("$($run.subtitletrack)" -notmatch '\[ger\]') { $p += "${label}: [subtitletrack] is '$($run.subtitletrack)', expected the German track" }
+            if (-not $run.survived) { $p += ('{0}: the player died, exit code 0x{1:X8}' -f $label, [uint32]$run.exitCode) }
+            elseif (-not $run.closed) { $p += "${label}: the player did not close within 20 s of WM_CLOSE" }
+            Note Gray ("  {0}: audiotrack [{1}] subtitletrack [{2}] {3}" -f $label, $run.audiotrack, $run.subtitletrack, $run.contentType)
+        }
+        Complete-Case 'variables-track-names' $p
     }
 }
 finally {
